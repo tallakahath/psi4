@@ -171,6 +171,10 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
 #endif
     /*- Whether to enable NVIDIA cuEST GPU acceleration (requires CUDA and cuEST libraries) -*/
     options.add_bool("USE_CUEST", false);
+    /*- Whether the cuEST exchange-correlation path evaluates the semilocal functional on the GPU
+    with CUDA LibXC. Only takes effect when Psi4 was built against a CUDA-enabled LibXC; false
+    evaluates the functional with host LibXC on grid values copied off the GPU. -*/
+    options.add_bool("CUEST_XC_DEVICE", true);
     /*- How GPU calculations should use mixed precision emulation (requires CUDA and cuEST libraries).
     ``ENABLED`` uses |globals__cuest_dfk_slices| and |globals__cuest_dfk_moduli| unchanged for every
     iteration. ``VARIABLE`` ignores those keywords and instead ramps both counts from
