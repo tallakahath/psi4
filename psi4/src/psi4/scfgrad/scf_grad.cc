@@ -250,8 +250,9 @@ SharedMatrix SCFDeriv::compute_gradient()
 #else
     // In order to expose range-seperated functioinals through cuEST, cuest_df_plan_ was passed alpha, beta, and omega in cuESTJK.cc.
     // These quantities must be reset here, as the gradient computation re-uses the same cuest_df_plan_ and thus already implicitly carries alpha, beta.
-    const bool use_cuest_grad = options_.get_str("SCF_TYPE").find("DF") != std::string::npos
-                                && options_.get_bool("USE_CUEST");
+    const std::string scf_type = options_.get_str("SCF_TYPE");
+    const bool use_cuest_grad = (scf_type.find("DF") != std::string::npos || scf_type == "DIRECT")
+                                && options_.get_bool("USE_CUEST") && (!jk_ || jk_->exchange_is_prescaled());
 
     if (use_cuest_grad) {
         alpha = 1.0;

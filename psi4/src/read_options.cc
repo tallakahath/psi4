@@ -195,6 +195,16 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     /*- Final number of Ozaki moduli in emulated DF K computations when
     |globals__cuest_mixed_precision| is ``VARIABLE`` (requires CUDA and cuEST libraries). -*/
     options.add_int("CUEST_DFK_MODULI_FINAL", 12);
+    /*- Basis function value threshold on the cuEST Grid-K exchange grid, used with
+    |globals__use_cuest| and |scf__scf_type| ``DFDIRJ+COSX``. Grid size, pruning and fitting
+    otherwise follow the COSX keywords. -*/
+    options.add_double("CUEST_GRIDK_COLLOCATION_THRESHOLD", 1.0E-18);
+    /*- Overlap eigenvalue cutoff of the canonical orthogonalization underlying the cuEST
+    Grid-K overlap fit (|scf__cosx_overlap_fitting|). -*/
+    options.add_double("CUEST_GRIDK_ORTHOGONALIZATION_CUTOFF", 1.0E-6);
+    /*- Eigenvalue cutoff, in (0, 1), on the quadrature overlap in the orthonormal basis for
+    the cuEST Grid-K overlap fit; directions below it are left out of the fit. -*/
+    options.add_double("CUEST_GRIDK_FITTING_CUTOFF", 1.0E-2);
 
     // Note that case-insensitive options are only functional as
     //   globals, not as module-level, and should be defined sparingly

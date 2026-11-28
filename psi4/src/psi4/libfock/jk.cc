@@ -31,6 +31,8 @@
 
 #include "jk.h"
 #include "cuESTJK.h"
+#include "cuESTDirectJK.h"
+#include "cuESTGridKJK.h"
 
 #include "psi4/lib3index/3index.h"
 #include "psi4/libpsio/psio.hpp"
@@ -148,6 +150,24 @@ std::shared_ptr<JK> JK::build_JK(std::shared_ptr<BasisSet> primary, std::shared_
         if (options["DEBUG"].has_changed()) jk->set_debug(options.get_int("DEBUG"));
         if (options["BENCH"].has_changed()) jk->set_bench(options.get_int("BENCH"));
         jk->set_condition(options.get_double("DF_FITTING_CONDITION"));
+
+        return jk;
+    } else if (jk_type == "DFDIRJ+COSX" && options.get_bool("USE_CUEST")) {
+        if (!auxiliary) {
+            throw PSIEXCEPTION("cuESTGridKJK requires an auxiliary (DF) basis set for J. Please set DF_BASIS_SCF.");
+        }
+        auto jk = std::make_shared<cuESTGridKJK>(primary, auxiliary, options);
+        if (options["PRINT"].has_changed()) jk->set_print(options.get_int("PRINT"));
+        if (options["DEBUG"].has_changed()) jk->set_debug(options.get_int("DEBUG"));
+        if (options["BENCH"].has_changed()) jk->set_bench(options.get_int("BENCH"));
+        jk->set_condition(options.get_double("DF_FITTING_CONDITION"));
+
+        return jk;
+    } else if (jk_type == "DIRECT" && options.get_bool("USE_CUEST")) {
+        auto jk = std::make_shared<cuESTDirectJK>(primary, options);
+        if (options["PRINT"].has_changed()) jk->set_print(options.get_int("PRINT"));
+        if (options["DEBUG"].has_changed()) jk->set_debug(options.get_int("DEBUG"));
+        if (options["BENCH"].has_changed()) jk->set_bench(options.get_int("BENCH"));
 
         return jk;
 #endif
