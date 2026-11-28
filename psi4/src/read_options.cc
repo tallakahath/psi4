@@ -195,6 +195,10 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     /*- Final number of Ozaki moduli in emulated DF K computations when
     |globals__cuest_mixed_precision| is ``VARIABLE`` (requires CUDA and cuEST libraries). -*/
     options.add_int("CUEST_DFK_MODULI_FINAL", 12);
+    /*- Whether |globals__use_cuest| also runs the SCF and gradient dense linear algebra
+    (orthogonalization, Fock diagonalization, densities, DIIS error, Lagrangian) through
+    cuBLAS/cuSOLVER rather than host BLAS/LAPACK. -*/
+    options.add_bool("CUEST_DEVICE_LINALG", true);
 
     // Note that case-insensitive options are only functional as
     //   globals, not as module-level, and should be defined sparingly
