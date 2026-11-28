@@ -103,6 +103,7 @@ extern brianInt brianRestrictionType;
 #include <cuest.h>
 #include <cuda_runtime.h>
 #include "psi4/libfock/cuESTCommon.h"
+#include "psi4/libfock/cuESTLinalg.h"
 extern cuestHandle_t cuest_handle;
 #endif
 
@@ -170,9 +171,7 @@ MintsHelper::MintsHelper(std::shared_ptr<Wavefunction> wavefunction)
 
 MintsHelper::~MintsHelper() {
 #ifdef USING_cuEST
-    if (options_.get_bool("USE_CUEST")) {
-        cuest_finalize();
-    }
+    cuest_finalize();
 #endif
 }
 
@@ -2087,6 +2086,9 @@ SharedMatrix MintsHelper::mo_transform(SharedMatrix Iso, SharedMatrix C1, Shared
     return Imo;
 }
 SharedMatrix MintsHelper::potential_grad(SharedMatrix D) {
+#ifdef USING_cuEST
+    if (use_cuest_deriv()) return potential_grad_cuest(D);
+#endif
     // Potential derivs
     int natom = basisset_->molecule()->natom();
     auto V = std::make_shared<Matrix>("Potential Gradient", natom, 3);
@@ -2172,6 +2174,9 @@ SharedMatrix MintsHelper::potential_grad(SharedMatrix D) {
 }
 
 SharedMatrix MintsHelper::kinetic_grad(SharedMatrix D) {
+#ifdef USING_cuEST
+    if (use_cuest_deriv()) return kinetic_grad_cuest(D);
+#endif
     // Kinetic
     SharedMatrix kinetic_mat(new Matrix("Kinetic Gradient", basisset_->molecule()->natom(), 3));
 #ifdef USING_BrianQC
@@ -2200,6 +2205,9 @@ SharedMatrix MintsHelper::kinetic_grad(SharedMatrix D) {
     return kinetic_mat;
 }
 SharedMatrix MintsHelper::overlap_grad(SharedMatrix D) {
+#ifdef USING_cuEST
+    if (use_cuest_deriv()) return overlap_grad_cuest(D);
+#endif
     // Overlap
     SharedMatrix overlap_mat(new Matrix("Overlap Gradient", basisset_->molecule()->natom(), 3));
 #ifdef USING_BrianQC
@@ -4634,6 +4642,101 @@ void MintsHelper::form_V_cuest(SharedMatrix hostV) {
     cudaFree(d_potential_matrix);
     cudaFree(d_xyz_matrix);
     cudaFree(d_q_matrix);
+}
+
+bool MintsHelper::use_cuest_deriv() const {
+    return cuest_oeint_plan_ != nullptr && options_.get_bool("USE_CUEST");
+}
+
+namespace {
+
+// Uploads a C1 nbf x nbf density; cuEST contracts the full symmetric matrix as libint's
+// grad_two_center_computer does.
+cuest_linalg::DeviceBuffer upload_cuest_density(const SharedMatrix& D, size_t nbf) {
+    if (D->nirrep() != 1 || (size_t)D->rowdim() != nbf || (size_t)D->coldim() != nbf) {
+        throw PSIEXCEPTION("cuEST one-electron derivatives need a C1 nbf x nbf density");
+    }
+    cuest_linalg::DeviceBuffer d_D;
+    d_D.upload(*D);
+    return d_D;
+}
+
+}  // namespace
+
+SharedMatrix MintsHelper::overlap_grad_cuest(SharedMatrix D) {
+    size_t natom = basisset_->molecule()->natom();
+    auto d_D = upload_cuest_density(D, basisset_->nbf());
+    cuest_linalg::DeviceBuffer d_grad(natom * 3);
+
+    cuestOverlapDerivativeComputeParameters_t params;
+    CHECK_CUEST(cuestParametersCreate(CUEST_OVERLAPDERIVATIVECOMPUTE_PARAMETERS, &params));
+    cuestWorkspaceDescriptor_t ws_desc;
+    CHECK_CUEST(cuestOverlapDerivativeComputeWorkspaceQuery(cuest_handle, cuest_oeint_plan_, params, &ws_desc,
+                                                            d_D.get(), d_grad.get()));
+    cuestWorkspace_t* ws = cuest_common::allocateWorkspace(&ws_desc);
+    CHECK_CUEST(cuestOverlapDerivativeCompute(cuest_handle, cuest_oeint_plan_, params, ws, d_D.get(), d_grad.get()));
+    cuest_common::freeWorkspace(ws);
+    CHECK_CUEST(cuestParametersDestroy(CUEST_OVERLAPDERIVATIVECOMPUTE_PARAMETERS, params));
+
+    auto grad = std::make_shared<Matrix>("Overlap Gradient", natom, 3);
+    d_grad.download(*grad);
+    return grad;
+}
+
+SharedMatrix MintsHelper::kinetic_grad_cuest(SharedMatrix D) {
+    size_t natom = basisset_->molecule()->natom();
+    auto d_D = upload_cuest_density(D, basisset_->nbf());
+    cuest_linalg::DeviceBuffer d_grad(natom * 3);
+
+    cuestKineticDerivativeComputeParameters_t params;
+    CHECK_CUEST(cuestParametersCreate(CUEST_KINETICDERIVATIVECOMPUTE_PARAMETERS, &params));
+    cuestWorkspaceDescriptor_t ws_desc;
+    CHECK_CUEST(cuestKineticDerivativeComputeWorkspaceQuery(cuest_handle, cuest_oeint_plan_, params, &ws_desc,
+                                                            d_D.get(), d_grad.get()));
+    cuestWorkspace_t* ws = cuest_common::allocateWorkspace(&ws_desc);
+    CHECK_CUEST(cuestKineticDerivativeCompute(cuest_handle, cuest_oeint_plan_, params, ws, d_D.get(), d_grad.get()));
+    cuest_common::freeWorkspace(ws);
+    CHECK_CUEST(cuestParametersDestroy(CUEST_KINETICDERIVATIVECOMPUTE_PARAMETERS, params));
+
+    auto grad = std::make_shared<Matrix>("Kinetic Gradient", natom, 3);
+    d_grad.download(*grad);
+    return grad;
+}
+
+SharedMatrix MintsHelper::potential_grad_cuest(SharedMatrix D) {
+    auto mol = basisset_->molecule();
+    size_t natom = mol->natom();
+    // Same nuclear point charges as form_V_cuest; the nuclei move with their basis
+    // functions, so the atom gradient is the basis-center plus the charge-center part.
+    std::vector<double> q(natom);
+    for (size_t A = 0; A < natom; A++) q[A] = -1.0 * mol->Z(A);
+    auto d_D = upload_cuest_density(D, basisset_->nbf());
+    cuest_linalg::DeviceBuffer d_xyz, d_q, d_basis_grad(natom * 3), d_charge_grad(natom * 3);
+    d_xyz.upload(mol->geometry().pointer()[0], natom * 3);
+    d_q.upload(q.data(), natom);
+
+    cuestPotentialDerivativeComputeParameters_t params;
+    CHECK_CUEST(cuestParametersCreate(CUEST_POTENTIALDERIVATIVECOMPUTE_PARAMETERS, &params));
+    cuestFfloatUsageMode_t ffloat = CUEST_FFLOAT_USAGE_MODE_OFF;
+    CHECK_CUEST(cuestParametersConfigure(CUEST_POTENTIALDERIVATIVECOMPUTE_PARAMETERS, params,
+                                         CUEST_POTENTIALDERIVATIVECOMPUTE_PARAMETERS_FFLOAT_USAGE_MODE, &ffloat,
+                                         sizeof(ffloat)));
+    cuestWorkspaceDescriptor_t ws_desc;
+    CHECK_CUEST(cuestPotentialDerivativeComputeWorkspaceQuery(cuest_handle, cuest_oeint_plan_, params, &ws_desc, natom,
+                                                              d_xyz.get(), d_q.get(), d_D.get(), d_basis_grad.get(),
+                                                              d_charge_grad.get()));
+    cuestWorkspace_t* ws = cuest_common::allocateWorkspace(&ws_desc);
+    CHECK_CUEST(cuestPotentialDerivativeCompute(cuest_handle, cuest_oeint_plan_, params, ws, natom, d_xyz.get(),
+                                                d_q.get(), d_D.get(), d_basis_grad.get(), d_charge_grad.get()));
+    cuest_common::freeWorkspace(ws);
+    CHECK_CUEST(cuestParametersDestroy(CUEST_POTENTIALDERIVATIVECOMPUTE_PARAMETERS, params));
+
+    auto grad = std::make_shared<Matrix>("Potential Gradient", natom, 3);
+    d_basis_grad.download(*grad);
+    auto charge_grad = std::make_shared<Matrix>("Potential Charge Gradient", natom, 3);
+    d_charge_grad.download(*charge_grad);
+    grad->add(charge_grad);
+    return grad;
 }
 #endif
 

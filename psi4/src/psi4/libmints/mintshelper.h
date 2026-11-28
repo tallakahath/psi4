@@ -141,6 +141,12 @@ class PSI_API MintsHelper {
     void form_T_cuest(SharedMatrix hostT);
     void form_V_cuest(SharedMatrix hostV);
 
+    /// Whether the integral derivatives below should come from cuEST.
+    bool use_cuest_deriv() const;
+    SharedMatrix overlap_grad_cuest(SharedMatrix D);
+    SharedMatrix kinetic_grad_cuest(SharedMatrix D);
+    SharedMatrix potential_grad_cuest(SharedMatrix D);
+
    public:
     cuestAOPairList_t cuest_pair_list() { return cuest_pair_list_; };
     cuestOEIntPlan_t cuest_oeint_plan() { return cuest_oeint_plan_; };
