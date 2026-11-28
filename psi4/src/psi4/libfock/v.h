@@ -138,6 +138,8 @@ class PSI_API VBase {
     /// zero XC contribution.  Routines without a cuEST implementation must call
     /// this to fail loudly instead.  \p what names the operation for the user.
     void throw_if_cuest_unsupported(const std::string& what) const;
+    /// True when the cuEST path should evaluate the functional with CUDA LibXC on the GPU.
+    bool cuest_xc_on_device() const;
 
    public:
     VBase(std::shared_ptr<SuperFunctional> functional, std::shared_ptr<BasisSet> primary, Options& options);

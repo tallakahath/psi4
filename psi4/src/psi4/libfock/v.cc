@@ -462,6 +462,13 @@ void VBase::common_init() {
     num_threads_ = omp_get_max_threads();
 #endif
 }
+bool VBase::cuest_xc_on_device() const {
+#ifdef USING_Libxc_CUDA
+    return options_.get_bool("CUEST_XC_DEVICE");
+#else
+    return false;
+#endif
+}
 void VBase::throw_if_cuest_unsupported(const std::string& what) const {
 #ifdef USING_cuEST
     if (options_.get_bool("USE_CUEST")) {
@@ -1850,16 +1857,18 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
             ));
         CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, weight_compute_parameters));
         cuest_common::freeWorkspace(temporary_workspace);
-#ifndef USING_Libxc_CUDA
-        // Only the host functional path reads the weights back; with CUDA LibXC they
-        // stay on the device and the quadrature reduction consumes them there.
-        SharedMatrix h_weights = std::make_shared<Matrix>("weights", 1, npoints);
-        double *p_weights = h_weights->pointer()[0];
-        err = cudaMemcpy(h_weights->pointer()[0], d_weights, npoints * sizeof(double), cudaMemcpyDeviceToHost);
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
+        const bool device_xc = cuest_xc_on_device();
+        // Only the host functional path reads the weights back.
+        SharedMatrix h_weights;
+        double* p_weights = nullptr;
+        if (!device_xc) {
+            h_weights = std::make_shared<Matrix>("weights", 1, npoints);
+            p_weights = h_weights->pointer()[0];
+            err = cudaMemcpy(p_weights, d_weights, npoints * sizeof(double), cudaMemcpyDeviceToHost);
+            if (err != cudaSuccess) {
+                throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
+            }
         }
-#endif
 
         // => Compute grid density (and derivatives) <= //
         cuestXCDensityComputeParameters_t density_compute_parameters;
@@ -1914,236 +1923,243 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
         double Exc = 0.0;
         double integrated_density = 0.0;
 #ifdef USING_Libxc_CUDA
-        // Grid-sized potential buffer out of the persistent workspace. The block shape
-        // repeats every SCF iteration, so this allocates once for the whole run instead
-        // of round-tripping cudaMalloc/cudaFree -- both of which synchronize -- per call.
-        d_Vxc_grid = cuest_xc_workspace().potential_a.ensure(npoints * ncomponents);
-        timer_on("cuEST XC: CUDA LibXC Functional");
-        evaluate_cuest_xc_device(functional_, npoints, ncomponents, d_rho, d_weights, d_Vxc_grid, Exc,
-                                 integrated_density);
-        timer_off("cuEST XC: CUDA LibXC Functional");
-#else
-        double* p_full_f = nullptr;
-        double* rho_0 = nullptr;
-        timer_on("cuEST XC: Host Functional");
-        // Copy the density and its derivatives to host, then transpose it for easier access.
-        SharedMatrix h_rho_matrix = std::make_shared<Matrix>("rho", npoints, ncomponents);
-        err = cudaMemcpy(h_rho_matrix->pointer()[0], d_rho, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost);
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
-        }
-        SharedMatrix h_rho_matrixT = h_rho_matrix->transpose();
-
-        SharedMatrix h_Vxc_grid = std::make_shared<Matrix>("Vxc_grid", npoints, ncomponents);
-        double* p_Vxc_grid = h_Vxc_grid->pointer()[0];
-        SharedMatrix rho, gamma, tau;
-        double* p_rho, *p_gamma, *p_tau;
-        SharedMatrix f, f_rho, f_gamma, f_tau;
-        double* p_f, *p_f_rho, *p_f_gamma, *p_f_tau;
-        SharedMatrix full_f, full_f_rho, full_f_gamma, full_f_tau;
-        double *p_full_f_rho, *p_full_f_gamma, *p_full_f_tau;
-        double *rho_x, *rho_y, *rho_z, *tau_0;
-        switch (ansatz_type) {
-            case CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_LDA:
-                rho = std::make_shared<Matrix>("rho", 1, npoints);
-                p_rho = rho->pointer()[0];
-        
-                rho_0 = h_rho_matrixT->pointer()[0];
-                for (int point = 0; point < npoints; point++) {
-                    p_rho[point] = 2 * rho_0[point];
-                }
-        
-                full_f = std::make_shared<Matrix>("full_f", 1, npoints);
-                full_f_rho = std::make_shared<Matrix>("full_f_rho", 1, npoints);
-                full_f->zero();
-                full_f_rho->zero();
-                p_full_f = full_f->pointer()[0];
-                p_full_f_rho = full_f_rho->pointer()[0];
-                f = std::make_shared<Matrix>("f", 1, npoints);
-                f_rho = std::make_shared<Matrix>("f_rho", 1, npoints);
-                f_tau = std::make_shared<Matrix>("f_tau", 1, npoints);
-                p_f = f->pointer()[0];
-                p_f_rho = f_rho->pointer()[0];
-                p_f_tau = f_tau->pointer()[0];
-                #pragma omp parallel num_threads(num_threads_)
-                {
-                    #ifdef _OPENMP  
-                    int tid = omp_get_thread_num();
-                    uint64_t start_point = work_per_thread[tid];
-                    uint64_t end_point = work_per_thread[tid+1];
-                    #else
-                    int tid = 0;
-                    uint64_t start_point = 0;
-                    uint64_t end_point = npoints;
-                    #endif
-
-                    // => Exchange contribution(s) <= //
-                    for (const auto& component : functional_->x_functionals()) {
-                        evaluate_cuest_xc_component(component, start_point, end_point, 1, 0, 0, p_rho, nullptr,
-                                                    nullptr, p_f, p_f_rho, nullptr, nullptr, p_full_f,
-                                                    p_full_f_rho, nullptr, nullptr);
-                    }
-                    // => Correlation contribution(s) <= //
-                    for (const auto& component : functional_->c_functionals()) {
-                        evaluate_cuest_xc_component(component, start_point, end_point, 1, 0, 0, p_rho, nullptr,
-                                                    nullptr, p_f, p_f_rho, nullptr, nullptr, p_full_f,
-                                                    p_full_f_rho, nullptr, nullptr);
-                    }
-                    for (int point = start_point; point < end_point; point++) {
-                        double w = p_weights[point];
-                        p_Vxc_grid[point] = w * p_full_f_rho[point];
-                    }
-                }
-            break;
-            case CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_GGA:
-                rho = std::make_shared<Matrix>("rho", 1, npoints);
-                p_rho = rho->pointer()[0];
-                gamma = std::make_shared<Matrix>("gamma", 1, npoints);
-                p_gamma = gamma->pointer()[0];
-        
-                rho_0 = h_rho_matrixT->pointer()[0];
-                rho_x = h_rho_matrixT->pointer()[1];
-                rho_y = h_rho_matrixT->pointer()[2];
-                rho_z = h_rho_matrixT->pointer()[3];
-                for (int point = 0; point < npoints; point++) {
-                    p_rho[point] = 2 * rho_0[point];
-                    p_gamma[point] = 4 * (rho_x[point] * rho_x[point] + rho_y[point] * rho_y[point] + rho_z[point] * rho_z[point]);
-                }
-        
-                full_f = std::make_shared<Matrix>("full_f", 1, npoints);
-                full_f_rho = std::make_shared<Matrix>("full_f_rho", 1, npoints);
-                full_f_gamma = std::make_shared<Matrix>("full_f_gamma", 1, npoints);
-                full_f->zero();
-                full_f_rho->zero();
-                full_f_gamma->zero();
-                p_full_f = full_f->pointer()[0];
-                p_full_f_rho = full_f_rho->pointer()[0];
-                p_full_f_gamma = full_f_gamma->pointer()[0];
-                f = std::make_shared<Matrix>("f", 1, npoints);
-                f_rho = std::make_shared<Matrix>("f_rho", 1, npoints);
-                f_gamma = std::make_shared<Matrix>("f_gamma", 1, npoints);
-                p_f = f->pointer()[0];
-                p_f_rho = f_rho->pointer()[0];
-                p_f_gamma = f_gamma->pointer()[0];
-
-                #pragma omp parallel num_threads(num_threads_)
-                {
-                    #ifdef _OPENMP  
-                    int tid = omp_get_thread_num();
-                    uint64_t start_point = work_per_thread[tid];
-                    uint64_t end_point = work_per_thread[tid+1];
-                    #else
-                    int tid = 0;
-                    uint64_t start_point = 0;
-                    uint64_t end_point = npoints;
-                    #endif
-                    // => Exchange contribution(s) <= //
-                    for (const auto& component : functional_->x_functionals()) {
-                        evaluate_cuest_xc_component(component, start_point, end_point, 1, 1, 0, p_rho, p_gamma,
-                                                    nullptr, p_f, p_f_rho, p_f_gamma, nullptr, p_full_f,
-                                                    p_full_f_rho, p_full_f_gamma, nullptr);
-                    }
-                    // => Correlation contribution(s) <= //
-                    for (const auto& component : functional_->c_functionals()) {
-                        evaluate_cuest_xc_component(component, start_point, end_point, 1, 1, 0, p_rho, p_gamma,
-                                                    nullptr, p_f, p_f_rho, p_f_gamma, nullptr, p_full_f,
-                                                    p_full_f_rho, p_full_f_gamma, nullptr);
-                    }
-                    for (int point = start_point; point < end_point; point++) {
-                        double w = p_weights[point];
-                        p_Vxc_grid[4 * point + 0] = w * p_full_f_rho[point];
-                        p_Vxc_grid[4 * point + 1] = 4 * w * p_full_f_gamma[point] * rho_x[point];
-                        p_Vxc_grid[4 * point + 2] = 4 * w * p_full_f_gamma[point] * rho_y[point];
-                        p_Vxc_grid[4 * point + 3] = 4 * w * p_full_f_gamma[point] * rho_z[point];
-                    }
-                }
-            break;
-            case CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_METAGGA:
-                rho = std::make_shared<Matrix>("rho", 1, npoints);
-                p_rho = rho->pointer()[0];
-                gamma = std::make_shared<Matrix>("gamma", 1, npoints);
-                p_gamma = gamma->pointer()[0];
-                tau = std::make_shared<Matrix>("tau", 1, npoints);
-                p_tau = tau->pointer()[0];
-        
-                rho_0 = h_rho_matrixT->pointer()[0];
-                rho_x = h_rho_matrixT->pointer()[1];
-                rho_y = h_rho_matrixT->pointer()[2];
-                rho_z = h_rho_matrixT->pointer()[3];
-                tau_0 = h_rho_matrixT->pointer()[4];
-                for (int point = 0; point < npoints; point++) {
-                    p_rho[point] = 2 * rho_0[point];
-                    p_gamma[point] = 4 * (rho_x[point] * rho_x[point] + rho_y[point] * rho_y[point] + rho_z[point] * rho_z[point]);
-                    p_tau[point] = 2 * tau_0[point];
-                }
-        
-                full_f = std::make_shared<Matrix>("full_f", 1, npoints);
-                full_f_rho = std::make_shared<Matrix>("full_f_rho", 1, npoints);
-                full_f_gamma = std::make_shared<Matrix>("full_f_gamma", 1, npoints);
-                full_f_tau = std::make_shared<Matrix>("full_f_tau", 1, npoints);
-                full_f->zero();
-                full_f_rho->zero();
-                full_f_gamma->zero();
-                full_f_tau->zero();
-                p_full_f = full_f->pointer()[0];
-                p_full_f_rho = full_f_rho->pointer()[0];
-                p_full_f_gamma = full_f_gamma->pointer()[0];
-                p_full_f_tau = full_f_tau->pointer()[0];
-                f = std::make_shared<Matrix>("f", 1, npoints);
-                f_rho = std::make_shared<Matrix>("f_rho", 1, npoints);
-                f_gamma = std::make_shared<Matrix>("f_gamma", 1, npoints);
-                f_tau = std::make_shared<Matrix>("f_tau", 1, npoints);
-                p_f = f->pointer()[0];
-                p_f_rho = f_rho->pointer()[0];
-                p_f_gamma = f_gamma->pointer()[0];
-                p_f_tau = f_tau->pointer()[0];
-                #pragma omp parallel num_threads(num_threads_)
-                {
-                    #ifdef _OPENMP  
-                    int tid = omp_get_thread_num();
-                    uint64_t start_point = work_per_thread[tid];
-                    uint64_t end_point = work_per_thread[tid+1];
-                    #else
-                    int tid = 0;
-                    uint64_t start_point = 0;
-                    uint64_t end_point = npoints;
-                    #endif
-                    // => Exchange contribution(s) <= //
-                    for (const auto& component : functional_->x_functionals()) {
-                        evaluate_cuest_xc_component(component, start_point, end_point, 1, 1, 1, p_rho, p_gamma,
-                                                    p_tau, p_f, p_f_rho, p_f_gamma, p_f_tau, p_full_f,
-                                                    p_full_f_rho, p_full_f_gamma, p_full_f_tau);
-                    }
-                    // => Correlation contribution(s) <= //
-                    for (const auto& component : functional_->c_functionals()) {
-                        evaluate_cuest_xc_component(component, start_point, end_point, 1, 1, 1, p_rho, p_gamma,
-                                                    p_tau, p_f, p_f_rho, p_f_gamma, p_f_tau, p_full_f,
-                                                    p_full_f_rho, p_full_f_gamma, p_full_f_tau);
-                    }
-                    for (int point = start_point; point < end_point; point++) {
-                        double w = p_weights[point];
-                        p_Vxc_grid[5 * point + 0] = w * p_full_f_rho[point];
-                        p_Vxc_grid[5 * point + 1] = 4 * w * p_full_f_gamma[point] * rho_x[point];
-                        p_Vxc_grid[5 * point + 2] = 4 * w * p_full_f_gamma[point] * rho_y[point];
-                        p_Vxc_grid[5 * point + 3] = 4 * w * p_full_f_gamma[point] * rho_z[point];
-                        p_Vxc_grid[5 * point + 4] = w * p_full_f_tau[point];
-                    }
-                }
-            break;
-            default:
-                throw PSIEXCEPTION("RV::compute_V: Invalid ansatz type.");
-        }
-
-        err = cudaMalloc((void**)&d_Vxc_grid, npoints * ncomponents * sizeof(double));
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMalloc failed in RV::compute_V");
-        }
-        err = cudaMemcpy(d_Vxc_grid, p_Vxc_grid, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice);
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
-        }
-        timer_off("cuEST XC: Host Functional");
+        if (device_xc) {
+            // Grid-sized potential buffer out of the persistent workspace. The block shape
+            // repeats every SCF iteration, so this allocates once for the whole run instead
+            // of round-tripping cudaMalloc/cudaFree -- both of which synchronize -- per call.
+            d_Vxc_grid = cuest_xc_workspace().potential_a.ensure(npoints * ncomponents);
+            timer_on("cuEST XC: CUDA LibXC Functional");
+            evaluate_cuest_xc_device(functional_, npoints, ncomponents, d_rho, d_weights, d_Vxc_grid, Exc,
+                                     integrated_density);
+            timer_off("cuEST XC: CUDA LibXC Functional");
+        } else
 #endif
+        {
+            double* p_full_f = nullptr;
+            double* rho_0 = nullptr;
+            timer_on("cuEST XC: Host Functional");
+            // Copy the density and its derivatives to host, then transpose it for easier access.
+            SharedMatrix h_rho_matrix = std::make_shared<Matrix>("rho", npoints, ncomponents);
+            err = cudaMemcpy(h_rho_matrix->pointer()[0], d_rho, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost);
+            if (err != cudaSuccess) {
+                throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
+            }
+            SharedMatrix h_rho_matrixT = h_rho_matrix->transpose();
+
+            SharedMatrix h_Vxc_grid = std::make_shared<Matrix>("Vxc_grid", npoints, ncomponents);
+            double* p_Vxc_grid = h_Vxc_grid->pointer()[0];
+            SharedMatrix rho, gamma, tau;
+            double* p_rho, *p_gamma, *p_tau;
+            SharedMatrix f, f_rho, f_gamma, f_tau;
+            double* p_f, *p_f_rho, *p_f_gamma, *p_f_tau;
+            SharedMatrix full_f, full_f_rho, full_f_gamma, full_f_tau;
+            double *p_full_f_rho, *p_full_f_gamma, *p_full_f_tau;
+            double *rho_x, *rho_y, *rho_z, *tau_0;
+            switch (ansatz_type) {
+                case CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_LDA:
+                    rho = std::make_shared<Matrix>("rho", 1, npoints);
+                    p_rho = rho->pointer()[0];
+        
+                    rho_0 = h_rho_matrixT->pointer()[0];
+                    for (int point = 0; point < npoints; point++) {
+                        p_rho[point] = 2 * rho_0[point];
+                    }
+        
+                    full_f = std::make_shared<Matrix>("full_f", 1, npoints);
+                    full_f_rho = std::make_shared<Matrix>("full_f_rho", 1, npoints);
+                    full_f->zero();
+                    full_f_rho->zero();
+                    p_full_f = full_f->pointer()[0];
+                    p_full_f_rho = full_f_rho->pointer()[0];
+                    f = std::make_shared<Matrix>("f", 1, npoints);
+                    f_rho = std::make_shared<Matrix>("f_rho", 1, npoints);
+                    f_tau = std::make_shared<Matrix>("f_tau", 1, npoints);
+                    p_f = f->pointer()[0];
+                    p_f_rho = f_rho->pointer()[0];
+                    p_f_tau = f_tau->pointer()[0];
+                    #pragma omp parallel num_threads(num_threads_)
+                    {
+                        #ifdef _OPENMP  
+                        int tid = omp_get_thread_num();
+                        uint64_t start_point = work_per_thread[tid];
+                        uint64_t end_point = work_per_thread[tid+1];
+                        #else
+                        int tid = 0;
+                        uint64_t start_point = 0;
+                        uint64_t end_point = npoints;
+                        #endif
+
+                        // => Exchange contribution(s) <= //
+                        for (const auto& component : functional_->x_functionals()) {
+                            evaluate_cuest_xc_component(component, start_point, end_point, 1, 0, 0, p_rho, nullptr,
+                                                        nullptr, p_f, p_f_rho, nullptr, nullptr, p_full_f,
+                                                        p_full_f_rho, nullptr, nullptr);
+                        }
+                        // => Correlation contribution(s) <= //
+                        for (const auto& component : functional_->c_functionals()) {
+                            evaluate_cuest_xc_component(component, start_point, end_point, 1, 0, 0, p_rho, nullptr,
+                                                        nullptr, p_f, p_f_rho, nullptr, nullptr, p_full_f,
+                                                        p_full_f_rho, nullptr, nullptr);
+                        }
+                        for (int point = start_point; point < end_point; point++) {
+                            double w = p_weights[point];
+                            p_Vxc_grid[point] = w * p_full_f_rho[point];
+                        }
+                    }
+                break;
+                case CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_GGA:
+                    rho = std::make_shared<Matrix>("rho", 1, npoints);
+                    p_rho = rho->pointer()[0];
+                    gamma = std::make_shared<Matrix>("gamma", 1, npoints);
+                    p_gamma = gamma->pointer()[0];
+        
+                    rho_0 = h_rho_matrixT->pointer()[0];
+                    rho_x = h_rho_matrixT->pointer()[1];
+                    rho_y = h_rho_matrixT->pointer()[2];
+                    rho_z = h_rho_matrixT->pointer()[3];
+                    for (int point = 0; point < npoints; point++) {
+                        p_rho[point] = 2 * rho_0[point];
+                        p_gamma[point] = 4 * (rho_x[point] * rho_x[point] + rho_y[point] * rho_y[point] + rho_z[point] * rho_z[point]);
+                    }
+        
+                    full_f = std::make_shared<Matrix>("full_f", 1, npoints);
+                    full_f_rho = std::make_shared<Matrix>("full_f_rho", 1, npoints);
+                    full_f_gamma = std::make_shared<Matrix>("full_f_gamma", 1, npoints);
+                    full_f->zero();
+                    full_f_rho->zero();
+                    full_f_gamma->zero();
+                    p_full_f = full_f->pointer()[0];
+                    p_full_f_rho = full_f_rho->pointer()[0];
+                    p_full_f_gamma = full_f_gamma->pointer()[0];
+                    f = std::make_shared<Matrix>("f", 1, npoints);
+                    f_rho = std::make_shared<Matrix>("f_rho", 1, npoints);
+                    f_gamma = std::make_shared<Matrix>("f_gamma", 1, npoints);
+                    p_f = f->pointer()[0];
+                    p_f_rho = f_rho->pointer()[0];
+                    p_f_gamma = f_gamma->pointer()[0];
+
+                    #pragma omp parallel num_threads(num_threads_)
+                    {
+                        #ifdef _OPENMP  
+                        int tid = omp_get_thread_num();
+                        uint64_t start_point = work_per_thread[tid];
+                        uint64_t end_point = work_per_thread[tid+1];
+                        #else
+                        int tid = 0;
+                        uint64_t start_point = 0;
+                        uint64_t end_point = npoints;
+                        #endif
+                        // => Exchange contribution(s) <= //
+                        for (const auto& component : functional_->x_functionals()) {
+                            evaluate_cuest_xc_component(component, start_point, end_point, 1, 1, 0, p_rho, p_gamma,
+                                                        nullptr, p_f, p_f_rho, p_f_gamma, nullptr, p_full_f,
+                                                        p_full_f_rho, p_full_f_gamma, nullptr);
+                        }
+                        // => Correlation contribution(s) <= //
+                        for (const auto& component : functional_->c_functionals()) {
+                            evaluate_cuest_xc_component(component, start_point, end_point, 1, 1, 0, p_rho, p_gamma,
+                                                        nullptr, p_f, p_f_rho, p_f_gamma, nullptr, p_full_f,
+                                                        p_full_f_rho, p_full_f_gamma, nullptr);
+                        }
+                        for (int point = start_point; point < end_point; point++) {
+                            double w = p_weights[point];
+                            p_Vxc_grid[4 * point + 0] = w * p_full_f_rho[point];
+                            p_Vxc_grid[4 * point + 1] = 4 * w * p_full_f_gamma[point] * rho_x[point];
+                            p_Vxc_grid[4 * point + 2] = 4 * w * p_full_f_gamma[point] * rho_y[point];
+                            p_Vxc_grid[4 * point + 3] = 4 * w * p_full_f_gamma[point] * rho_z[point];
+                        }
+                    }
+                break;
+                case CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_METAGGA:
+                    rho = std::make_shared<Matrix>("rho", 1, npoints);
+                    p_rho = rho->pointer()[0];
+                    gamma = std::make_shared<Matrix>("gamma", 1, npoints);
+                    p_gamma = gamma->pointer()[0];
+                    tau = std::make_shared<Matrix>("tau", 1, npoints);
+                    p_tau = tau->pointer()[0];
+        
+                    rho_0 = h_rho_matrixT->pointer()[0];
+                    rho_x = h_rho_matrixT->pointer()[1];
+                    rho_y = h_rho_matrixT->pointer()[2];
+                    rho_z = h_rho_matrixT->pointer()[3];
+                    tau_0 = h_rho_matrixT->pointer()[4];
+                    for (int point = 0; point < npoints; point++) {
+                        p_rho[point] = 2 * rho_0[point];
+                        p_gamma[point] = 4 * (rho_x[point] * rho_x[point] + rho_y[point] * rho_y[point] + rho_z[point] * rho_z[point]);
+                        p_tau[point] = 2 * tau_0[point];
+                    }
+        
+                    full_f = std::make_shared<Matrix>("full_f", 1, npoints);
+                    full_f_rho = std::make_shared<Matrix>("full_f_rho", 1, npoints);
+                    full_f_gamma = std::make_shared<Matrix>("full_f_gamma", 1, npoints);
+                    full_f_tau = std::make_shared<Matrix>("full_f_tau", 1, npoints);
+                    full_f->zero();
+                    full_f_rho->zero();
+                    full_f_gamma->zero();
+                    full_f_tau->zero();
+                    p_full_f = full_f->pointer()[0];
+                    p_full_f_rho = full_f_rho->pointer()[0];
+                    p_full_f_gamma = full_f_gamma->pointer()[0];
+                    p_full_f_tau = full_f_tau->pointer()[0];
+                    f = std::make_shared<Matrix>("f", 1, npoints);
+                    f_rho = std::make_shared<Matrix>("f_rho", 1, npoints);
+                    f_gamma = std::make_shared<Matrix>("f_gamma", 1, npoints);
+                    f_tau = std::make_shared<Matrix>("f_tau", 1, npoints);
+                    p_f = f->pointer()[0];
+                    p_f_rho = f_rho->pointer()[0];
+                    p_f_gamma = f_gamma->pointer()[0];
+                    p_f_tau = f_tau->pointer()[0];
+                    #pragma omp parallel num_threads(num_threads_)
+                    {
+                        #ifdef _OPENMP  
+                        int tid = omp_get_thread_num();
+                        uint64_t start_point = work_per_thread[tid];
+                        uint64_t end_point = work_per_thread[tid+1];
+                        #else
+                        int tid = 0;
+                        uint64_t start_point = 0;
+                        uint64_t end_point = npoints;
+                        #endif
+                        // => Exchange contribution(s) <= //
+                        for (const auto& component : functional_->x_functionals()) {
+                            evaluate_cuest_xc_component(component, start_point, end_point, 1, 1, 1, p_rho, p_gamma,
+                                                        p_tau, p_f, p_f_rho, p_f_gamma, p_f_tau, p_full_f,
+                                                        p_full_f_rho, p_full_f_gamma, p_full_f_tau);
+                        }
+                        // => Correlation contribution(s) <= //
+                        for (const auto& component : functional_->c_functionals()) {
+                            evaluate_cuest_xc_component(component, start_point, end_point, 1, 1, 1, p_rho, p_gamma,
+                                                        p_tau, p_f, p_f_rho, p_f_gamma, p_f_tau, p_full_f,
+                                                        p_full_f_rho, p_full_f_gamma, p_full_f_tau);
+                        }
+                        for (int point = start_point; point < end_point; point++) {
+                            double w = p_weights[point];
+                            p_Vxc_grid[5 * point + 0] = w * p_full_f_rho[point];
+                            p_Vxc_grid[5 * point + 1] = 4 * w * p_full_f_gamma[point] * rho_x[point];
+                            p_Vxc_grid[5 * point + 2] = 4 * w * p_full_f_gamma[point] * rho_y[point];
+                            p_Vxc_grid[5 * point + 3] = 4 * w * p_full_f_gamma[point] * rho_z[point];
+                            p_Vxc_grid[5 * point + 4] = w * p_full_f_tau[point];
+                        }
+                    }
+                break;
+                default:
+                    throw PSIEXCEPTION("RV::compute_V: Invalid ansatz type.");
+            }
+
+            err = cudaMalloc((void**)&d_Vxc_grid, npoints * ncomponents * sizeof(double));
+            if (err != cudaSuccess) {
+                throw PSIEXCEPTION("cudaMalloc failed in RV::compute_V");
+            }
+            err = cudaMemcpy(d_Vxc_grid, p_Vxc_grid, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice);
+            if (err != cudaSuccess) {
+                throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
+            }
+            timer_off("cuEST XC: Host Functional");
+            for (int point = 0; point < npoints; point++) {
+                Exc += 2 * p_weights[point] * p_full_f[point] * rho_0[point];
+                integrated_density += 2 * p_weights[point] * rho_0[point];
+            }
+        }
 
         // => Compute the potential matrix from its grid representation <= //
         cuestXCPotentialComputeParameters_t potential_compute_parameters;
@@ -2174,10 +2190,8 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
         cudaFree(d_rho);
         cudaFree(d_weights);
 
-#ifndef USING_Libxc_CUDA
-        // Under CUDA LibXC this buffer belongs to the persistent workspace.
-        cudaFree(d_Vxc_grid);
-#endif
+        // On the device path this buffer belongs to the persistent workspace.
+        if (!device_xc) cudaFree(d_Vxc_grid);
         auto V_AO = std::make_shared<Matrix>("V AO Temp", nbf_, nbf_);
         err = cudaMemcpy(V_AO->get_pointer(0), d_Vxc, nbf2 * sizeof(double), cudaMemcpyDeviceToHost);
         if (err != cudaSuccess) {
@@ -2185,13 +2199,6 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
             throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
         }
 
-#ifndef USING_Libxc_CUDA
-        // The CUDA LibXC path already summed these on the device.
-        for (int point = 0; point < npoints; point++) {
-            Exc += 2 * p_weights[point] * p_full_f[point] * rho_0[point];
-            integrated_density += 2 * p_weights[point] * rho_0[point];
-        }
-#endif
         quad_values_["FUNCTIONAL"] = Exc;
         quad_values_["RHO_A"] = integrated_density;
         quad_values_["RHO_B"] = integrated_density;
@@ -4203,16 +4210,18 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
             ));
         CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, weight_compute_parameters));
         cuest_common::freeWorkspace(temporary_workspace);
-#ifndef USING_Libxc_CUDA
-        // Only the host functional path reads the weights back; with CUDA LibXC they
-        // stay on the device and the quadrature reduction consumes them there.
-        SharedMatrix h_weights = std::make_shared<Matrix>("weights", 1, npoints);
-        double *p_weights = h_weights->pointer()[0];
-        err = cudaMemcpy(h_weights->pointer()[0], d_weights, npoints * sizeof(double), cudaMemcpyDeviceToHost);
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
+        const bool device_xc = cuest_xc_on_device();
+        // Only the host functional path reads the weights back.
+        SharedMatrix h_weights;
+        double* p_weights = nullptr;
+        if (!device_xc) {
+            h_weights = std::make_shared<Matrix>("weights", 1, npoints);
+            p_weights = h_weights->pointer()[0];
+            err = cudaMemcpy(p_weights, d_weights, npoints * sizeof(double), cudaMemcpyDeviceToHost);
+            if (err != cudaSuccess) {
+                throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
+            }
         }
-#endif
 
         // => Compute grid density (and derivatives) <= //
         cuestXCDensityComputeParameters_t density_compute_parameters;
@@ -4306,314 +4315,322 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
         double integrated_density_a = 0.0;
         double integrated_density_b = 0.0;
 #ifdef USING_Libxc_CUDA
-        // Both grid-sized potential buffers come from the persistent workspace, so the
-        // block shape is allocated once for the run rather than twice per evaluation.
-        d_Vxc_grid_a = cuest_xc_workspace().potential_a.ensure(npoints * ncomponents);
-        d_Vxc_grid_b = cuest_xc_workspace().potential_b.ensure(npoints * ncomponents);
-        timer_on("cuEST XC: CUDA LibXC Functional");
-        evaluate_cuest_xc_device_polarized(functional_, npoints, ncomponents, d_rho_a, d_rho_b, d_weights,
-                                           d_Vxc_grid_a, d_Vxc_grid_b, Exc, integrated_density_a,
-                                           integrated_density_b);
-        timer_off("cuEST XC: CUDA LibXC Functional");
-#else
-        double* p_full_f = nullptr;
-        double* rho_0_a = nullptr;
-        double* rho_0_b = nullptr;
-        timer_on("cuEST XC: Host Functional");
-        // Copy the density and its derivatives to host, then transpose it for easier access.
-        SharedMatrix h_rho_a_matrix = std::make_shared<Matrix>("rho_a", npoints, ncomponents);
-        SharedMatrix h_rho_b_matrix = std::make_shared<Matrix>("rho_b", npoints, ncomponents);
-        err = cudaMemcpy(h_rho_a_matrix->pointer()[0], d_rho_a, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost);
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
-        }
-        err = cudaMemcpy(h_rho_b_matrix->pointer()[0], d_rho_b, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost);
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
-        }
-        SharedMatrix h_rho_a_matrixT = h_rho_a_matrix->transpose();
-        SharedMatrix h_rho_b_matrixT = h_rho_b_matrix->transpose();
-
-        SharedMatrix h_Vxc_grid_a = std::make_shared<Matrix>("Vxc_grid_a", npoints, ncomponents);
-        SharedMatrix h_Vxc_grid_b = std::make_shared<Matrix>("Vxc_grid_b", npoints, ncomponents);
-        double* p_Vxc_grid_a = h_Vxc_grid_a->pointer()[0];
-        double* p_Vxc_grid_b = h_Vxc_grid_b->pointer()[0];
-        SharedMatrix rho, gamma, tau;
-        double* p_rho, *p_gamma, *p_tau;
-        SharedMatrix f, f_rho, f_gamma, f_tau;
-        double* p_f, *p_f_rho, *p_f_gamma, *p_f_tau;
-        SharedMatrix full_f, full_f_rho, full_f_gamma, full_f_tau;
-        double *p_full_f_rho, *p_full_f_gamma, *p_full_f_tau;
-        double *rho_x_a, *rho_y_a, *rho_z_a, *tau_0_a;
-        double *rho_x_b, *rho_y_b, *rho_z_b, *tau_0_b;
-        switch (ansatz_type) {
-            case CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_LDA:
-                rho = std::make_shared<Matrix>("rho", npoints, 2);
-                p_rho = rho->pointer()[0];
-                gamma = std::make_shared<Matrix>("gamma", npoints, 3);
-                p_gamma = gamma->pointer()[0];
-        
-                rho_0_a = h_rho_a_matrixT->pointer()[0];
-
-                rho_0_b = h_rho_b_matrixT->pointer()[0];
-                for (int point = 0; point < npoints; point++) {
-                    p_rho[2 * point + 0] = rho_0_a[point];
-                    p_rho[2 * point + 1] = rho_0_b[point];
-                }
-        
-                full_f = std::make_shared<Matrix>("full_f", npoints, 1);
-                full_f_rho = std::make_shared<Matrix>("full_f_rho", npoints, 2);
-                full_f->zero();
-                full_f_rho->zero();
-                p_full_f = full_f->pointer()[0];
-                p_full_f_rho = full_f_rho->pointer()[0];
-                f = std::make_shared<Matrix>("f", npoints, 1);
-                f_rho = std::make_shared<Matrix>("f_rho", npoints, 2);
-                p_f = f->pointer()[0];
-                p_f_rho = f_rho->pointer()[0];
-                #pragma omp parallel num_threads(num_threads_)
-                {
-                    #ifdef _OPENMP  
-                    int tid = omp_get_thread_num();
-                    uint64_t start_point = work_per_thread[tid];
-                    uint64_t end_point = work_per_thread[tid+1];
-                    #else
-                    int tid = 0;
-                    uint64_t start_point = 0;
-                    uint64_t end_point = npoints;
-                    #endif
-                    // => Exchange contribution(s) <= //
-                    for (const auto& component : functional_->x_functionals()) {
-                        evaluate_cuest_xc_component(component, start_point, end_point, 2, 0, 0, p_rho, nullptr,
-                                                    nullptr, p_f, p_f_rho, nullptr, nullptr, p_full_f,
-                                                    p_full_f_rho, nullptr, nullptr);
-                    }
-                    // => Correlation contribution(s) <= //
-                    for (const auto& component : functional_->c_functionals()) {
-                        evaluate_cuest_xc_component(component, start_point, end_point, 2, 0, 0, p_rho, nullptr,
-                                                    nullptr, p_f, p_f_rho, nullptr, nullptr, p_full_f,
-                                                    p_full_f_rho, nullptr, nullptr);
-                    }
-                    for (int point = start_point; point < end_point; point++) {
-                        double w = p_weights[point];
-
-                        p_Vxc_grid_a[point] = w * p_full_f_rho[2 * point + 0];
-                        p_Vxc_grid_b[point] = w * p_full_f_rho[2 * point + 1];
-                    }
-                }
-                break;
-            case CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_GGA:
-                rho = std::make_shared<Matrix>("rho", npoints, 2);
-                p_rho = rho->pointer()[0];
-                gamma = std::make_shared<Matrix>("gamma", npoints, 3);
-                p_gamma = gamma->pointer()[0];
-        
-                rho_0_a = h_rho_a_matrixT->pointer()[0];
-                rho_x_a = h_rho_a_matrixT->pointer()[1];
-                rho_y_a = h_rho_a_matrixT->pointer()[2];
-                rho_z_a = h_rho_a_matrixT->pointer()[3];
-
-                rho_0_b = h_rho_b_matrixT->pointer()[0];
-                rho_x_b = h_rho_b_matrixT->pointer()[1];
-                rho_y_b = h_rho_b_matrixT->pointer()[2];
-                rho_z_b = h_rho_b_matrixT->pointer()[3];
-                for (int point = 0; point < npoints; point++) {
-                    p_rho[2 * point + 0] = rho_0_a[point];
-                    p_rho[2 * point + 1] = rho_0_b[point];
-                    double gamma_aa = rho_x_a[point] * rho_x_a[point]
-                                    + rho_y_a[point] * rho_y_a[point]
-                                    + rho_z_a[point] * rho_z_a[point];
-                    double gamma_ab = rho_x_a[point] * rho_x_b[point]
-                                    + rho_y_a[point] * rho_y_b[point]
-                                    + rho_z_a[point] * rho_z_b[point];
-                    double gamma_bb = rho_x_b[point] * rho_x_b[point]
-                                    + rho_y_b[point] * rho_y_b[point]
-                                    + rho_z_b[point] * rho_z_b[point];
-                    p_gamma[3 * point + 0] = gamma_aa;
-                    p_gamma[3 * point + 1] = gamma_ab;
-                    p_gamma[3 * point + 2] = gamma_bb;
-                }
-        
-                full_f = std::make_shared<Matrix>("full_f", npoints, 1);
-                full_f_rho = std::make_shared<Matrix>("full_f_rho", npoints, 2);
-                full_f_gamma = std::make_shared<Matrix>("full_f_gamma", npoints, 3);
-                full_f->zero();
-                full_f_rho->zero();
-                full_f_gamma->zero();
-                p_full_f = full_f->pointer()[0];
-                p_full_f_rho = full_f_rho->pointer()[0];
-                p_full_f_gamma = full_f_gamma->pointer()[0];
-                f = std::make_shared<Matrix>("f", npoints, 1);
-                f_rho = std::make_shared<Matrix>("f_rho", npoints, 2);
-                f_gamma = std::make_shared<Matrix>("f_gamma", npoints, 3);
-                p_f = f->pointer()[0];
-                p_f_rho = f_rho->pointer()[0];
-                p_f_gamma = f_gamma->pointer()[0];
-                #pragma omp parallel num_threads(num_threads_)
-                {
-                    #ifdef _OPENMP  
-                    int tid = omp_get_thread_num();
-                    uint64_t start_point = work_per_thread[tid];
-                    uint64_t end_point = work_per_thread[tid+1];
-                    #else
-                    int tid = 0;
-                    uint64_t start_point = 0;
-                    uint64_t end_point = npoints;
-                    #endif
-                    // => Exchange contribution(s) <= //
-                    for (const auto& component : functional_->x_functionals()) {
-                        evaluate_cuest_xc_component(component, start_point, end_point, 2, 3, 0, p_rho, p_gamma,
-                                                    nullptr, p_f, p_f_rho, p_f_gamma, nullptr, p_full_f,
-                                                    p_full_f_rho, p_full_f_gamma, nullptr);
-                    }
-                    // => Correlation contribution(s) <= //
-                    for (const auto& component : functional_->c_functionals()) {
-                        evaluate_cuest_xc_component(component, start_point, end_point, 2, 3, 0, p_rho, p_gamma,
-                                                    nullptr, p_f, p_f_rho, p_f_gamma, nullptr, p_full_f,
-                                                    p_full_f_rho, p_full_f_gamma, nullptr);
-                    }
-                    for (int point = start_point; point < end_point; point++) {
-                        double w = p_weights[point];
-                        double f_gamma_aa = p_full_f_gamma[3 * point + 0];
-                        double f_gamma_ab = p_full_f_gamma[3 * point + 1];
-                        double f_gamma_bb = p_full_f_gamma[3 * point + 2];
-
-                        p_Vxc_grid_a[4 * point + 0] = w * p_full_f_rho[2 * point + 0];
-                        p_Vxc_grid_a[4 * point + 1] = w * (2 * f_gamma_aa * rho_x_a[point] + f_gamma_ab * rho_x_b[point]);
-                        p_Vxc_grid_a[4 * point + 2] = w * (2 * f_gamma_aa * rho_y_a[point] + f_gamma_ab * rho_y_b[point]);
-                        p_Vxc_grid_a[4 * point + 3] = w * (2 * f_gamma_aa * rho_z_a[point] + f_gamma_ab * rho_z_b[point]);
-
-                        p_Vxc_grid_b[4 * point + 0] = w * p_full_f_rho[2 * point + 1];
-                        p_Vxc_grid_b[4 * point + 1] = w * (2 * f_gamma_bb * rho_x_b[point] + f_gamma_ab * rho_x_a[point]);
-                        p_Vxc_grid_b[4 * point + 2] = w * (2 * f_gamma_bb * rho_y_b[point] + f_gamma_ab * rho_y_a[point]);
-                        p_Vxc_grid_b[4 * point + 3] = w * (2 * f_gamma_bb * rho_z_b[point] + f_gamma_ab * rho_z_a[point]);
-                    }
-                }
-                break;
-            case CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_METAGGA:
-                rho = std::make_shared<Matrix>("rho", npoints, 2);
-                p_rho = rho->pointer()[0];
-                gamma = std::make_shared<Matrix>("gamma", npoints, 3);
-                p_gamma = gamma->pointer()[0];
-                tau = std::make_shared<Matrix>("tau", npoints, 3);
-                p_tau = tau->pointer()[0];
-        
-                rho_0_a = h_rho_a_matrixT->pointer()[0];
-                rho_x_a = h_rho_a_matrixT->pointer()[1];
-                rho_y_a = h_rho_a_matrixT->pointer()[2];
-                rho_z_a = h_rho_a_matrixT->pointer()[3];
-                tau_0_a = h_rho_a_matrixT->pointer()[4];
-
-                rho_0_b = h_rho_b_matrixT->pointer()[0];
-                rho_x_b = h_rho_b_matrixT->pointer()[1];
-                rho_y_b = h_rho_b_matrixT->pointer()[2];
-                rho_z_b = h_rho_b_matrixT->pointer()[3];
-                tau_0_b = h_rho_b_matrixT->pointer()[4];
-                for (int point = 0; point < npoints; point++) {
-                    p_rho[2 * point + 0] = rho_0_a[point];
-                    p_rho[2 * point + 1] = rho_0_b[point];
-                    double gamma_aa = rho_x_a[point] * rho_x_a[point]
-                                    + rho_y_a[point] * rho_y_a[point]
-                                    + rho_z_a[point] * rho_z_a[point];
-                    double gamma_ab = rho_x_a[point] * rho_x_b[point]
-                                    + rho_y_a[point] * rho_y_b[point]
-                                    + rho_z_a[point] * rho_z_b[point];
-                    double gamma_bb = rho_x_b[point] * rho_x_b[point]
-                                    + rho_y_b[point] * rho_y_b[point]
-                                    + rho_z_b[point] * rho_z_b[point];
-                    p_gamma[3 * point + 0] = gamma_aa;
-                    p_gamma[3 * point + 1] = gamma_ab;
-                    p_gamma[3 * point + 2] = gamma_bb;
-                    p_tau[2 * point + 0] = tau_0_a[point];
-                    p_tau[2 * point + 1] = tau_0_b[point];
-                }
-        
-                full_f = std::make_shared<Matrix>("full_f", npoints, 1);
-                full_f_rho = std::make_shared<Matrix>("full_f_rho", npoints, 2);
-                full_f_gamma = std::make_shared<Matrix>("full_f_gamma", npoints, 3);
-                full_f_tau = std::make_shared<Matrix>("full_f_tau", npoints, 2);
-                full_f->zero();
-                full_f_rho->zero();
-                full_f_gamma->zero();
-                full_f_tau->zero();
-                p_full_f = full_f->pointer()[0];
-                p_full_f_rho = full_f_rho->pointer()[0];
-                p_full_f_gamma = full_f_gamma->pointer()[0];
-                p_full_f_tau = full_f_tau->pointer()[0];
-                f = std::make_shared<Matrix>("f", npoints, 1);
-                f_rho = std::make_shared<Matrix>("f_rho", npoints, 2);
-                f_gamma = std::make_shared<Matrix>("f_gamma", npoints, 3);
-                f_tau = std::make_shared<Matrix>("f_tau", npoints, 2);
-                p_f = f->pointer()[0];
-                p_f_rho = f_rho->pointer()[0];
-                p_f_gamma = f_gamma->pointer()[0];
-                p_f_tau = f_tau->pointer()[0];
-                #pragma omp parallel num_threads(num_threads_)
-                {
-                    #ifdef _OPENMP  
-                    int tid = omp_get_thread_num();
-                    uint64_t start_point = work_per_thread[tid];
-                    uint64_t end_point = work_per_thread[tid+1];
-                    #else
-                    int tid = 0;
-                    uint64_t start_point = 0;
-                    uint64_t end_point = npoints;
-                    #endif
-                    // => Exchange contribution(s) <= //
-                    for (const auto& component : functional_->x_functionals()) {
-                        evaluate_cuest_xc_component(component, start_point, end_point, 2, 3, 2, p_rho, p_gamma,
-                                                    p_tau, p_f, p_f_rho, p_f_gamma, p_f_tau, p_full_f,
-                                                    p_full_f_rho, p_full_f_gamma, p_full_f_tau);
-                    }
-                    // => Correlation contribution(s) <= //
-                    for (const auto& component : functional_->c_functionals()) {
-                        evaluate_cuest_xc_component(component, start_point, end_point, 2, 3, 2, p_rho, p_gamma,
-                                                    p_tau, p_f, p_f_rho, p_f_gamma, p_f_tau, p_full_f,
-                                                    p_full_f_rho, p_full_f_gamma, p_full_f_tau);
-                    }
-                    for (int point = start_point; point < end_point; point++) {
-                        double w = p_weights[point];
-                        double f_gamma_aa = p_full_f_gamma[3 * point + 0];
-                        double f_gamma_ab = p_full_f_gamma[3 * point + 1];
-                        double f_gamma_bb = p_full_f_gamma[3 * point + 2];
-
-                        p_Vxc_grid_a[5 * point + 0] = w * p_full_f_rho[2 * point + 0];
-                        p_Vxc_grid_a[5 * point + 1] = w * (2 * f_gamma_aa * rho_x_a[point] + f_gamma_ab * rho_x_b[point]);
-                        p_Vxc_grid_a[5 * point + 2] = w * (2 * f_gamma_aa * rho_y_a[point] + f_gamma_ab * rho_y_b[point]);
-                        p_Vxc_grid_a[5 * point + 3] = w * (2 * f_gamma_aa * rho_z_a[point] + f_gamma_ab * rho_z_b[point]);
-                        p_Vxc_grid_a[5 * point + 4] = w * p_full_f_tau[2 * point + 0];
-
-                        p_Vxc_grid_b[5 * point + 0] = w * p_full_f_rho[2 * point + 1];
-                        p_Vxc_grid_b[5 * point + 1] = w * (2 * f_gamma_bb * rho_x_b[point] + f_gamma_ab * rho_x_a[point]);
-                        p_Vxc_grid_b[5 * point + 2] = w * (2 * f_gamma_bb * rho_y_b[point] + f_gamma_ab * rho_y_a[point]);
-                        p_Vxc_grid_b[5 * point + 3] = w * (2 * f_gamma_bb * rho_z_b[point] + f_gamma_ab * rho_z_a[point]);
-                        p_Vxc_grid_b[5 * point + 4] = w * p_full_f_tau[2 * point + 1];
-                    }
-                }
-                break;
-            default:
-                throw PSIEXCEPTION("UV::compute_V: Invalid ansatz type.");
-        }
-
-        err = cudaMalloc((void**)&d_Vxc_grid_a, npoints * ncomponents * sizeof(double));
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
-        }
-        err = cudaMemcpy(d_Vxc_grid_a, p_Vxc_grid_a, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice);
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
-        }
-        err = cudaMalloc((void**)&d_Vxc_grid_b, npoints * ncomponents * sizeof(double));
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
-        }
-        err = cudaMemcpy(d_Vxc_grid_b, p_Vxc_grid_b, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice);
-        if (err != cudaSuccess) {
-            throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
-        }
-
-        timer_off("cuEST XC: Host Functional");
+        if (device_xc) {
+            // Both grid-sized potential buffers come from the persistent workspace, so the
+            // block shape is allocated once for the run rather than twice per evaluation.
+            d_Vxc_grid_a = cuest_xc_workspace().potential_a.ensure(npoints * ncomponents);
+            d_Vxc_grid_b = cuest_xc_workspace().potential_b.ensure(npoints * ncomponents);
+            timer_on("cuEST XC: CUDA LibXC Functional");
+            evaluate_cuest_xc_device_polarized(functional_, npoints, ncomponents, d_rho_a, d_rho_b, d_weights,
+                                               d_Vxc_grid_a, d_Vxc_grid_b, Exc, integrated_density_a,
+                                               integrated_density_b);
+            timer_off("cuEST XC: CUDA LibXC Functional");
+        } else
 #endif
+        {
+            double* p_full_f = nullptr;
+            double* rho_0_a = nullptr;
+            double* rho_0_b = nullptr;
+            timer_on("cuEST XC: Host Functional");
+            // Copy the density and its derivatives to host, then transpose it for easier access.
+            SharedMatrix h_rho_a_matrix = std::make_shared<Matrix>("rho_a", npoints, ncomponents);
+            SharedMatrix h_rho_b_matrix = std::make_shared<Matrix>("rho_b", npoints, ncomponents);
+            err = cudaMemcpy(h_rho_a_matrix->pointer()[0], d_rho_a, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost);
+            if (err != cudaSuccess) {
+                throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
+            }
+            err = cudaMemcpy(h_rho_b_matrix->pointer()[0], d_rho_b, npoints * ncomponents * sizeof(double), cudaMemcpyDeviceToHost);
+            if (err != cudaSuccess) {
+                throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
+            }
+            SharedMatrix h_rho_a_matrixT = h_rho_a_matrix->transpose();
+            SharedMatrix h_rho_b_matrixT = h_rho_b_matrix->transpose();
+
+            SharedMatrix h_Vxc_grid_a = std::make_shared<Matrix>("Vxc_grid_a", npoints, ncomponents);
+            SharedMatrix h_Vxc_grid_b = std::make_shared<Matrix>("Vxc_grid_b", npoints, ncomponents);
+            double* p_Vxc_grid_a = h_Vxc_grid_a->pointer()[0];
+            double* p_Vxc_grid_b = h_Vxc_grid_b->pointer()[0];
+            SharedMatrix rho, gamma, tau;
+            double* p_rho, *p_gamma, *p_tau;
+            SharedMatrix f, f_rho, f_gamma, f_tau;
+            double* p_f, *p_f_rho, *p_f_gamma, *p_f_tau;
+            SharedMatrix full_f, full_f_rho, full_f_gamma, full_f_tau;
+            double *p_full_f_rho, *p_full_f_gamma, *p_full_f_tau;
+            double *rho_x_a, *rho_y_a, *rho_z_a, *tau_0_a;
+            double *rho_x_b, *rho_y_b, *rho_z_b, *tau_0_b;
+            switch (ansatz_type) {
+                case CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_LDA:
+                    rho = std::make_shared<Matrix>("rho", npoints, 2);
+                    p_rho = rho->pointer()[0];
+                    gamma = std::make_shared<Matrix>("gamma", npoints, 3);
+                    p_gamma = gamma->pointer()[0];
+        
+                    rho_0_a = h_rho_a_matrixT->pointer()[0];
+
+                    rho_0_b = h_rho_b_matrixT->pointer()[0];
+                    for (int point = 0; point < npoints; point++) {
+                        p_rho[2 * point + 0] = rho_0_a[point];
+                        p_rho[2 * point + 1] = rho_0_b[point];
+                    }
+        
+                    full_f = std::make_shared<Matrix>("full_f", npoints, 1);
+                    full_f_rho = std::make_shared<Matrix>("full_f_rho", npoints, 2);
+                    full_f->zero();
+                    full_f_rho->zero();
+                    p_full_f = full_f->pointer()[0];
+                    p_full_f_rho = full_f_rho->pointer()[0];
+                    f = std::make_shared<Matrix>("f", npoints, 1);
+                    f_rho = std::make_shared<Matrix>("f_rho", npoints, 2);
+                    p_f = f->pointer()[0];
+                    p_f_rho = f_rho->pointer()[0];
+                    #pragma omp parallel num_threads(num_threads_)
+                    {
+                        #ifdef _OPENMP  
+                        int tid = omp_get_thread_num();
+                        uint64_t start_point = work_per_thread[tid];
+                        uint64_t end_point = work_per_thread[tid+1];
+                        #else
+                        int tid = 0;
+                        uint64_t start_point = 0;
+                        uint64_t end_point = npoints;
+                        #endif
+                        // => Exchange contribution(s) <= //
+                        for (const auto& component : functional_->x_functionals()) {
+                            evaluate_cuest_xc_component(component, start_point, end_point, 2, 0, 0, p_rho, nullptr,
+                                                        nullptr, p_f, p_f_rho, nullptr, nullptr, p_full_f,
+                                                        p_full_f_rho, nullptr, nullptr);
+                        }
+                        // => Correlation contribution(s) <= //
+                        for (const auto& component : functional_->c_functionals()) {
+                            evaluate_cuest_xc_component(component, start_point, end_point, 2, 0, 0, p_rho, nullptr,
+                                                        nullptr, p_f, p_f_rho, nullptr, nullptr, p_full_f,
+                                                        p_full_f_rho, nullptr, nullptr);
+                        }
+                        for (int point = start_point; point < end_point; point++) {
+                            double w = p_weights[point];
+
+                            p_Vxc_grid_a[point] = w * p_full_f_rho[2 * point + 0];
+                            p_Vxc_grid_b[point] = w * p_full_f_rho[2 * point + 1];
+                        }
+                    }
+                    break;
+                case CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_GGA:
+                    rho = std::make_shared<Matrix>("rho", npoints, 2);
+                    p_rho = rho->pointer()[0];
+                    gamma = std::make_shared<Matrix>("gamma", npoints, 3);
+                    p_gamma = gamma->pointer()[0];
+        
+                    rho_0_a = h_rho_a_matrixT->pointer()[0];
+                    rho_x_a = h_rho_a_matrixT->pointer()[1];
+                    rho_y_a = h_rho_a_matrixT->pointer()[2];
+                    rho_z_a = h_rho_a_matrixT->pointer()[3];
+
+                    rho_0_b = h_rho_b_matrixT->pointer()[0];
+                    rho_x_b = h_rho_b_matrixT->pointer()[1];
+                    rho_y_b = h_rho_b_matrixT->pointer()[2];
+                    rho_z_b = h_rho_b_matrixT->pointer()[3];
+                    for (int point = 0; point < npoints; point++) {
+                        p_rho[2 * point + 0] = rho_0_a[point];
+                        p_rho[2 * point + 1] = rho_0_b[point];
+                        double gamma_aa = rho_x_a[point] * rho_x_a[point]
+                                        + rho_y_a[point] * rho_y_a[point]
+                                        + rho_z_a[point] * rho_z_a[point];
+                        double gamma_ab = rho_x_a[point] * rho_x_b[point]
+                                        + rho_y_a[point] * rho_y_b[point]
+                                        + rho_z_a[point] * rho_z_b[point];
+                        double gamma_bb = rho_x_b[point] * rho_x_b[point]
+                                        + rho_y_b[point] * rho_y_b[point]
+                                        + rho_z_b[point] * rho_z_b[point];
+                        p_gamma[3 * point + 0] = gamma_aa;
+                        p_gamma[3 * point + 1] = gamma_ab;
+                        p_gamma[3 * point + 2] = gamma_bb;
+                    }
+        
+                    full_f = std::make_shared<Matrix>("full_f", npoints, 1);
+                    full_f_rho = std::make_shared<Matrix>("full_f_rho", npoints, 2);
+                    full_f_gamma = std::make_shared<Matrix>("full_f_gamma", npoints, 3);
+                    full_f->zero();
+                    full_f_rho->zero();
+                    full_f_gamma->zero();
+                    p_full_f = full_f->pointer()[0];
+                    p_full_f_rho = full_f_rho->pointer()[0];
+                    p_full_f_gamma = full_f_gamma->pointer()[0];
+                    f = std::make_shared<Matrix>("f", npoints, 1);
+                    f_rho = std::make_shared<Matrix>("f_rho", npoints, 2);
+                    f_gamma = std::make_shared<Matrix>("f_gamma", npoints, 3);
+                    p_f = f->pointer()[0];
+                    p_f_rho = f_rho->pointer()[0];
+                    p_f_gamma = f_gamma->pointer()[0];
+                    #pragma omp parallel num_threads(num_threads_)
+                    {
+                        #ifdef _OPENMP  
+                        int tid = omp_get_thread_num();
+                        uint64_t start_point = work_per_thread[tid];
+                        uint64_t end_point = work_per_thread[tid+1];
+                        #else
+                        int tid = 0;
+                        uint64_t start_point = 0;
+                        uint64_t end_point = npoints;
+                        #endif
+                        // => Exchange contribution(s) <= //
+                        for (const auto& component : functional_->x_functionals()) {
+                            evaluate_cuest_xc_component(component, start_point, end_point, 2, 3, 0, p_rho, p_gamma,
+                                                        nullptr, p_f, p_f_rho, p_f_gamma, nullptr, p_full_f,
+                                                        p_full_f_rho, p_full_f_gamma, nullptr);
+                        }
+                        // => Correlation contribution(s) <= //
+                        for (const auto& component : functional_->c_functionals()) {
+                            evaluate_cuest_xc_component(component, start_point, end_point, 2, 3, 0, p_rho, p_gamma,
+                                                        nullptr, p_f, p_f_rho, p_f_gamma, nullptr, p_full_f,
+                                                        p_full_f_rho, p_full_f_gamma, nullptr);
+                        }
+                        for (int point = start_point; point < end_point; point++) {
+                            double w = p_weights[point];
+                            double f_gamma_aa = p_full_f_gamma[3 * point + 0];
+                            double f_gamma_ab = p_full_f_gamma[3 * point + 1];
+                            double f_gamma_bb = p_full_f_gamma[3 * point + 2];
+
+                            p_Vxc_grid_a[4 * point + 0] = w * p_full_f_rho[2 * point + 0];
+                            p_Vxc_grid_a[4 * point + 1] = w * (2 * f_gamma_aa * rho_x_a[point] + f_gamma_ab * rho_x_b[point]);
+                            p_Vxc_grid_a[4 * point + 2] = w * (2 * f_gamma_aa * rho_y_a[point] + f_gamma_ab * rho_y_b[point]);
+                            p_Vxc_grid_a[4 * point + 3] = w * (2 * f_gamma_aa * rho_z_a[point] + f_gamma_ab * rho_z_b[point]);
+
+                            p_Vxc_grid_b[4 * point + 0] = w * p_full_f_rho[2 * point + 1];
+                            p_Vxc_grid_b[4 * point + 1] = w * (2 * f_gamma_bb * rho_x_b[point] + f_gamma_ab * rho_x_a[point]);
+                            p_Vxc_grid_b[4 * point + 2] = w * (2 * f_gamma_bb * rho_y_b[point] + f_gamma_ab * rho_y_a[point]);
+                            p_Vxc_grid_b[4 * point + 3] = w * (2 * f_gamma_bb * rho_z_b[point] + f_gamma_ab * rho_z_a[point]);
+                        }
+                    }
+                    break;
+                case CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_METAGGA:
+                    rho = std::make_shared<Matrix>("rho", npoints, 2);
+                    p_rho = rho->pointer()[0];
+                    gamma = std::make_shared<Matrix>("gamma", npoints, 3);
+                    p_gamma = gamma->pointer()[0];
+                    tau = std::make_shared<Matrix>("tau", npoints, 3);
+                    p_tau = tau->pointer()[0];
+        
+                    rho_0_a = h_rho_a_matrixT->pointer()[0];
+                    rho_x_a = h_rho_a_matrixT->pointer()[1];
+                    rho_y_a = h_rho_a_matrixT->pointer()[2];
+                    rho_z_a = h_rho_a_matrixT->pointer()[3];
+                    tau_0_a = h_rho_a_matrixT->pointer()[4];
+
+                    rho_0_b = h_rho_b_matrixT->pointer()[0];
+                    rho_x_b = h_rho_b_matrixT->pointer()[1];
+                    rho_y_b = h_rho_b_matrixT->pointer()[2];
+                    rho_z_b = h_rho_b_matrixT->pointer()[3];
+                    tau_0_b = h_rho_b_matrixT->pointer()[4];
+                    for (int point = 0; point < npoints; point++) {
+                        p_rho[2 * point + 0] = rho_0_a[point];
+                        p_rho[2 * point + 1] = rho_0_b[point];
+                        double gamma_aa = rho_x_a[point] * rho_x_a[point]
+                                        + rho_y_a[point] * rho_y_a[point]
+                                        + rho_z_a[point] * rho_z_a[point];
+                        double gamma_ab = rho_x_a[point] * rho_x_b[point]
+                                        + rho_y_a[point] * rho_y_b[point]
+                                        + rho_z_a[point] * rho_z_b[point];
+                        double gamma_bb = rho_x_b[point] * rho_x_b[point]
+                                        + rho_y_b[point] * rho_y_b[point]
+                                        + rho_z_b[point] * rho_z_b[point];
+                        p_gamma[3 * point + 0] = gamma_aa;
+                        p_gamma[3 * point + 1] = gamma_ab;
+                        p_gamma[3 * point + 2] = gamma_bb;
+                        p_tau[2 * point + 0] = tau_0_a[point];
+                        p_tau[2 * point + 1] = tau_0_b[point];
+                    }
+        
+                    full_f = std::make_shared<Matrix>("full_f", npoints, 1);
+                    full_f_rho = std::make_shared<Matrix>("full_f_rho", npoints, 2);
+                    full_f_gamma = std::make_shared<Matrix>("full_f_gamma", npoints, 3);
+                    full_f_tau = std::make_shared<Matrix>("full_f_tau", npoints, 2);
+                    full_f->zero();
+                    full_f_rho->zero();
+                    full_f_gamma->zero();
+                    full_f_tau->zero();
+                    p_full_f = full_f->pointer()[0];
+                    p_full_f_rho = full_f_rho->pointer()[0];
+                    p_full_f_gamma = full_f_gamma->pointer()[0];
+                    p_full_f_tau = full_f_tau->pointer()[0];
+                    f = std::make_shared<Matrix>("f", npoints, 1);
+                    f_rho = std::make_shared<Matrix>("f_rho", npoints, 2);
+                    f_gamma = std::make_shared<Matrix>("f_gamma", npoints, 3);
+                    f_tau = std::make_shared<Matrix>("f_tau", npoints, 2);
+                    p_f = f->pointer()[0];
+                    p_f_rho = f_rho->pointer()[0];
+                    p_f_gamma = f_gamma->pointer()[0];
+                    p_f_tau = f_tau->pointer()[0];
+                    #pragma omp parallel num_threads(num_threads_)
+                    {
+                        #ifdef _OPENMP  
+                        int tid = omp_get_thread_num();
+                        uint64_t start_point = work_per_thread[tid];
+                        uint64_t end_point = work_per_thread[tid+1];
+                        #else
+                        int tid = 0;
+                        uint64_t start_point = 0;
+                        uint64_t end_point = npoints;
+                        #endif
+                        // => Exchange contribution(s) <= //
+                        for (const auto& component : functional_->x_functionals()) {
+                            evaluate_cuest_xc_component(component, start_point, end_point, 2, 3, 2, p_rho, p_gamma,
+                                                        p_tau, p_f, p_f_rho, p_f_gamma, p_f_tau, p_full_f,
+                                                        p_full_f_rho, p_full_f_gamma, p_full_f_tau);
+                        }
+                        // => Correlation contribution(s) <= //
+                        for (const auto& component : functional_->c_functionals()) {
+                            evaluate_cuest_xc_component(component, start_point, end_point, 2, 3, 2, p_rho, p_gamma,
+                                                        p_tau, p_f, p_f_rho, p_f_gamma, p_f_tau, p_full_f,
+                                                        p_full_f_rho, p_full_f_gamma, p_full_f_tau);
+                        }
+                        for (int point = start_point; point < end_point; point++) {
+                            double w = p_weights[point];
+                            double f_gamma_aa = p_full_f_gamma[3 * point + 0];
+                            double f_gamma_ab = p_full_f_gamma[3 * point + 1];
+                            double f_gamma_bb = p_full_f_gamma[3 * point + 2];
+
+                            p_Vxc_grid_a[5 * point + 0] = w * p_full_f_rho[2 * point + 0];
+                            p_Vxc_grid_a[5 * point + 1] = w * (2 * f_gamma_aa * rho_x_a[point] + f_gamma_ab * rho_x_b[point]);
+                            p_Vxc_grid_a[5 * point + 2] = w * (2 * f_gamma_aa * rho_y_a[point] + f_gamma_ab * rho_y_b[point]);
+                            p_Vxc_grid_a[5 * point + 3] = w * (2 * f_gamma_aa * rho_z_a[point] + f_gamma_ab * rho_z_b[point]);
+                            p_Vxc_grid_a[5 * point + 4] = w * p_full_f_tau[2 * point + 0];
+
+                            p_Vxc_grid_b[5 * point + 0] = w * p_full_f_rho[2 * point + 1];
+                            p_Vxc_grid_b[5 * point + 1] = w * (2 * f_gamma_bb * rho_x_b[point] + f_gamma_ab * rho_x_a[point]);
+                            p_Vxc_grid_b[5 * point + 2] = w * (2 * f_gamma_bb * rho_y_b[point] + f_gamma_ab * rho_y_a[point]);
+                            p_Vxc_grid_b[5 * point + 3] = w * (2 * f_gamma_bb * rho_z_b[point] + f_gamma_ab * rho_z_a[point]);
+                            p_Vxc_grid_b[5 * point + 4] = w * p_full_f_tau[2 * point + 1];
+                        }
+                    }
+                    break;
+                default:
+                    throw PSIEXCEPTION("UV::compute_V: Invalid ansatz type.");
+            }
+
+            err = cudaMalloc((void**)&d_Vxc_grid_a, npoints * ncomponents * sizeof(double));
+            if (err != cudaSuccess) {
+                throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
+            }
+            err = cudaMemcpy(d_Vxc_grid_a, p_Vxc_grid_a, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice);
+            if (err != cudaSuccess) {
+                throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
+            }
+            err = cudaMalloc((void**)&d_Vxc_grid_b, npoints * ncomponents * sizeof(double));
+            if (err != cudaSuccess) {
+                throw PSIEXCEPTION("cudaMalloc failed in UV::compute_V");
+            }
+            err = cudaMemcpy(d_Vxc_grid_b, p_Vxc_grid_b, npoints * ncomponents * sizeof(double), cudaMemcpyHostToDevice);
+            if (err != cudaSuccess) {
+                throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
+            }
+
+            timer_off("cuEST XC: Host Functional");
+            for (int point = 0; point < npoints; point++) {
+                Exc += p_weights[point] * p_full_f[point] * (rho_0_a[point] + rho_0_b[point]);
+                integrated_density_a += p_weights[point] * rho_0_a[point];
+                integrated_density_b += p_weights[point] * rho_0_b[point];
+            }
+        }
         // => Compute the potential matrix from its grid representation <= //
         cuestXCPotentialComputeParameters_t potential_compute_parameters;
         CHECK_CUEST(cuestParametersCreate(CUEST_XCPOTENTIALCOMPUTE_PARAMETERS, &potential_compute_parameters));
@@ -4667,11 +4684,11 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
         cudaFree(d_rho_a);
         cudaFree(d_rho_b);
         cudaFree(d_weights);
-#ifndef USING_Libxc_CUDA
-        // Under CUDA LibXC these belong to the persistent workspace.
-        cudaFree(d_Vxc_grid_a);
-        cudaFree(d_Vxc_grid_b);
-#endif
+        // On the device path these belong to the persistent workspace.
+        if (!device_xc) {
+            cudaFree(d_Vxc_grid_a);
+            cudaFree(d_Vxc_grid_b);
+        }
         auto Va_AO = std::make_shared<Matrix>("Va AO Temp", nbf_, nbf_);
         auto Vb_AO = std::make_shared<Matrix>("Vb AO Temp", nbf_, nbf_);
         err = cudaMemcpy(Va_AO->get_pointer(0), d_Vxc_a, nbf2 * sizeof(double), cudaMemcpyDeviceToHost);
@@ -4685,14 +4702,6 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
             throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
         }
 
-#ifndef USING_Libxc_CUDA
-        // The CUDA LibXC path already summed these on the device.
-        for (int point = 0; point < npoints; point++) {
-            Exc += p_weights[point] * p_full_f[point] * (rho_0_a[point] + rho_0_b[point]);
-            integrated_density_a += p_weights[point] * rho_0_a[point];
-            integrated_density_b += p_weights[point] * rho_0_b[point];
-        }
-#endif
         quad_values_["FUNCTIONAL"] = Exc;
         quad_values_["RHO_A"] = integrated_density_a;
         quad_values_["RHO_B"] = integrated_density_b;
