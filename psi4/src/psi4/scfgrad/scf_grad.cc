@@ -63,6 +63,7 @@
 #include "jk_grad.h"
 
 #ifdef USING_cuEST
+#include "psi4/libfock/cuESTLinalg.h"
 #include "psi4/libpsipcm/cuestpcm.h"
 #endif
 
@@ -219,20 +220,29 @@ SharedMatrix SCFDeriv::compute_gradient()
         // Energy weighted density matrix
         SharedMatrix W(Da->clone());
         W->set_name("W");
+        auto W_gemm = [&](const SharedMatrix& A, const SharedMatrix& B, double beta) {
+#ifdef USING_cuEST
+            if (cuest_linalg::enabled(options_)) {
+                cuest_linalg::gemm(false, true, 1.0, *A, *B, beta, *W);
+                return;
+            }
+#endif
+            W->gemm(false, true, 1.0, A, B, beta);
+        };
 
         // Alpha
         auto tmp = Ca_occ->clone();
         for (size_t i = 0; i < nalpha; i++){
             tmp->scale_column(0, i, eps_a_occ->get(i));
         }
-        W->gemm(false, true, 1.0, tmp, Ca_occ, 0.0);
+        W_gemm(tmp, Ca_occ, 0.0);
 
         // Beta
         tmp->copy(Cb_occ);
         for (size_t i = 0; i < nbeta; i++){
             tmp->scale_column(0, i, eps_b_occ->get(i));
         }
-        W->gemm(false, true, 1.0, tmp, Cb_occ, 1.0);
+        W_gemm(tmp, Cb_occ, 1.0);
 
         gradients_["Overlap"] = mints->overlap_grad(W);
         gradients_["Overlap"]->scale(-1.0);
