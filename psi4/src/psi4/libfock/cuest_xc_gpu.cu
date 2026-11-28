@@ -131,6 +131,16 @@ __global__ void pack_potential_polarized_kernel(std::size_t npoints, std::size_t
     }
 }
 
+__global__ void energy_density_kernel(std::size_t npoints, std::size_t nrho, double scale, const double* full_f,
+                                      const double* rho, double* out) {
+    const std::size_t point = blockIdx.x * blockDim.x + threadIdx.x;
+    if (point >= npoints) return;
+
+    double total = 0.0;
+    for (std::size_t s = 0; s < nrho; ++s) total += rho[nrho * point + s];
+    out[point] = scale * full_f[point] * total;
+}
+
 inline int blocks(std::size_t npoints) { return static_cast<int>((npoints + block_size - 1) / block_size); }
 
 // A fixed launch shape for the quadrature reduction: the partial count does not
@@ -235,6 +245,12 @@ cudaError_t cuest_xc_pack_potential_polarized(std::size_t npoints, std::size_t n
     pack_potential_polarized_kernel<<<blocks(npoints), block_size>>>(npoints, ncomponents, density_a, density_b,
                                                                      weights, v_rho, v_gamma, v_tau, potential_a,
                                                                      potential_b);
+    return cudaGetLastError();
+}
+
+cudaError_t cuest_xc_energy_density(std::size_t npoints, std::size_t nrho, double scale, const double* full_f,
+                                    const double* rho, double* out) {
+    energy_density_kernel<<<blocks(npoints), block_size>>>(npoints, nrho, scale, full_f, rho, out);
     return cudaGetLastError();
 }
 

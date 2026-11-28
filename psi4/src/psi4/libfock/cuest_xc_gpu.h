@@ -35,6 +35,11 @@ cudaError_t cuest_xc_pack_potential_polarized(std::size_t npoints, std::size_t n
                                               const double* v_gamma, const double* v_tau, double* potential_a,
                                               double* potential_b);
 
+// out[p] = scale * full_f[p] * sum_s rho[nrho * p + s]: LibXC's energy per particle times the
+// total density, for the grid-weight derivative.
+cudaError_t cuest_xc_energy_density(std::size_t npoints, std::size_t nrho, double scale, const double* full_f,
+                                    const double* rho, double* out);
+
 // Doubles of device scratch cuest_xc_reduce_* needs; nvalues is 2 for RKS, 3 for UKS.
 std::size_t cuest_xc_reduce_scratch(std::size_t nvalues);
 
