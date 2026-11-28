@@ -322,6 +322,14 @@ void cuest_init() {
         ));
         CHECK_CUEST(cuestCreate(handle_parameters, &cuest_handle));
         CHECK_CUEST(cuestParametersDestroy(CUEST_HANDLE_PARAMETERS, handle_parameters));
+
+        uint32_t major = 0, minor = 0, patch = 0, cc_major = 0, cc_minor = 0;
+        CHECK_CUEST(cuestGetMajorVersion(cuest_handle, &major));
+        CHECK_CUEST(cuestGetMinorVersion(cuest_handle, &minor));
+        CHECK_CUEST(cuestGetPatchVersion(cuest_handle, &patch));
+        CHECK_CUEST(cuestGetComputeCapabilityTarget(cuest_handle, &cc_major, &cc_minor));
+        outfile->Printf("  cuEST version %u.%u.%u (built against %d.%d.%d), compute capability target %u.%u\n", major,
+                        minor, patch, CUEST_VER_MAJOR, CUEST_VER_MINOR, CUEST_VER_PATCH, cc_major, cc_minor);
     } catch (...) {
         cuest_cleanup_noexcept();
         throw;
