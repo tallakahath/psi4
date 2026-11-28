@@ -123,3 +123,38 @@ particular can differ by around :math:`10^{-4} E_h`. The region-based schemes
 (``ROBUST``, ``TREUTLER``), the Slater-based schemes, and unpruned grids are
 unaffected.
 
+
+.. _`sec:cuest_jk`:
+
+Coulomb and exchange algorithms
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Under |globals__use_cuest|, |globals__scf_type| selects which cuEST builder
+forms J and K. Each of these returns exchange that already carries the
+functional's exact-exchange fraction and, for range-separated functionals, the
+long-range term, and each has analytic gradients on the GPU.
+
+* ``DF``, ``MEM_DF``, ``DISK_DF``: density-fitted J and K.
+
+* ``DIRECT``: exact four-center J and K, integral-direct, with range
+  separation. |scf__ints_tolerance| sets the AO pair screening; when it is
+  set explicitly (or |scf__screening| is ``NONE``), it also replaces cuEST's
+  default density-weighted Schwarz threshold of :math:`10^{-13}`. Only
+  symmetric densities are supported.
+
+* ``DFDIRJ+COSX``: density-fitted J and seminumerical (Grid-K) exchange,
+  the cuEST counterpart of the CPU COSX algorithm. The COSX keywords keep their
+  meaning: the SCF converges on the grid set by
+  |scf__cosx_radial_points_initial| and |scf__cosx_spherical_points_initial|,
+  then continues for |scf__cosx_maxiter_final| iterations on the grid set by
+  |scf__cosx_radial_points_final| and |scf__cosx_spherical_points_final|;
+  |scf__cosx_pruning_scheme| applies, and |scf__cosx_overlap_fitting| selects
+  cuEST's symmetric overlap fit of the collocation.
+  |globals__cuest_gridk_collocation_threshold|,
+  |globals__cuest_gridk_orthogonalization_cutoff|, and
+  |globals__cuest_gridk_fitting_cutoff| tune the grid and the fit. As for the
+  DFT grid, the partitioning is Stratmann's regardless of the CPU COSX default.
+  The gradient is that of the energy on the grid of the last SCF iteration,
+  including the grid-weight and fit terms (the grid moves with the atoms), so
+  for a gradient set |scf__cosx_maxiter_final| to ``-1``, or make the two grids
+  equal, so that the SCF is converged on that grid.
