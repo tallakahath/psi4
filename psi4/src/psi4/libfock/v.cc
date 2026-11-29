@@ -64,6 +64,7 @@
 
 #ifdef USING_cuEST
 #include <array>
+#include <cmath>
 #include <cuest.h>
 #include <xc.h>
 #include <cublas_v2.h>
@@ -294,7 +295,7 @@ void VBase::set_Cocc(std::vector<SharedMatrix> Coccs) {
         std::vector<uint64_t> noccs;
         for (SharedMatrix Cocc : Coccs) {
             noccs.push_back(Cocc->colspi()[0]);
-            auto CoccT = Cocc->transpose();
+            auto CoccT = cuest_coefficients_to_frame(Cocc)->transpose();
             cudaError_t err = cudaMemcpy(d_Coccs_AO_ + d_Cocc_offset, CoccT->get_pointer(0), Cocc->size() * sizeof(double), cudaMemcpyHostToDevice);
             if (err != cudaSuccess) {
                 throw PSIEXCEPTION("cudaMemcpy failed in VBase::set_Cocc");
@@ -304,6 +305,118 @@ void VBase::set_Cocc(std::vector<SharedMatrix> Coccs) {
     }
 #endif
 }
+#ifdef USING_cuEST
+namespace {
+using CuestFramePolynomial = std::vector<std::pair<double, std::array<int, 3>>>;
+
+/// The angular polynomials of a shell, in psi4's AO order.
+std::vector<CuestFramePolynomial> cuest_frame_shell_polynomials(int l, bool pure) {
+    std::vector<CuestFramePolynomial> polys;
+    if (!pure || l == 0) {
+        for (int i = 0; i <= l; i++)
+            for (int j = 0; j <= i; j++) polys.push_back({{1.0, {l - i, i - j, j}}});
+        return polys;
+    }
+    SphericalTransform st(l);
+    polys.resize(2 * l + 1);
+    for (int i = 0; i < st.n(); i++) polys[st.pureindex(i)].push_back({st.coef(i), {st.a(i), st.b(i), st.c(i)}});
+    return polys;
+}
+
+double cuest_frame_evaluate(const CuestFramePolynomial& p, const double* u) {
+    double v = 0.0;
+    for (const auto& term : p)
+        v += term.first * std::pow(u[0], term.second[0]) * std::pow(u[1], term.second[1]) *
+             std::pow(u[2], term.second[2]);
+    return v;
+}
+
+/// M with P(u) = P(Q^T u) M for the row of a shell's polynomials, fit exactly on points of the unit sphere.
+SharedMatrix cuest_frame_shell_rotation(int l, bool pure, const Matrix& Q) {
+    const auto polys = cuest_frame_shell_polynomials(l, pure);
+    const int n = polys.size();
+    const int npts = 4 * n + 4;
+    auto B = std::make_shared<Matrix>(npts, n);
+    auto Y = std::make_shared<Matrix>(npts, n);
+    const double golden = M_PI * (3.0 - std::sqrt(5.0));
+    for (int k = 0; k < npts; k++) {
+        const double z = 1.0 - 2.0 * (k + 0.5) / npts;
+        const double r = std::sqrt(1.0 - z * z);
+        const double u[3] = {r * std::cos(golden * k), r * std::sin(golden * k), z};
+        double v[3];
+        for (int i = 0; i < 3; i++) v[i] = Q.get(0, i) * u[0] + Q.get(1, i) * u[1] + Q.get(2, i) * u[2];
+        for (int m = 0; m < n; m++) {
+            B->set(k, m, cuest_frame_evaluate(polys[m], u));
+            Y->set(k, m, cuest_frame_evaluate(polys[m], v));
+        }
+    }
+    auto YtY = std::make_shared<Matrix>(n, n);
+    YtY->gemm(true, false, 1.0, Y, Y, 0.0);
+    YtY->general_invert();
+    auto YtB = std::make_shared<Matrix>(n, n);
+    YtB->gemm(true, false, 1.0, Y, B, 0.0);
+    auto M = std::make_shared<Matrix>(n, n);
+    M->gemm(false, false, 1.0, YtY, YtB, 0.0);
+    return M;
+}
+}  // namespace
+
+void VBase::build_cuest_frame() {
+    cuest_frame_Q_ = nullptr;
+    cuest_frame_M_.clear();
+    auto Q = grid_->orientation();
+    bool identity = true;
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) identity = identity && Q->get(i, j) == (i == j ? 1.0 : 0.0);
+    if (identity) return;
+    cuest_frame_Q_ = Q;
+    for (int s = 0; s < primary_->nshell(); s++) {
+        const auto& shell = primary_->shell(s);
+        cuest_frame_M_.push_back(cuest_frame_shell_rotation(shell.am(), shell.is_pure(), *Q));
+    }
+}
+SharedMatrix VBase::cuest_coefficients_to_frame(SharedMatrix C) const {
+    if (!cuest_frame_Q_) return C;
+    auto Cf = std::make_shared<Matrix>("C (cuEST grid frame)", C->rowdim(), C->coldim());
+    double** Cp = C->pointer();
+    double** Cfp = Cf->pointer();
+    for (int s = 0; s < primary_->nshell(); s++) {
+        const int off = primary_->shell(s).function_index();
+        double** Mp = cuest_frame_M_[s]->pointer();
+        for (int i = 0; i < cuest_frame_M_[s]->rowdim(); i++)
+            for (int j = 0; j < cuest_frame_M_[s]->coldim(); j++)
+                C_DAXPY(C->coldim(), Mp[i][j], Cp[off + j], 1, Cfp[off + i], 1);
+    }
+    return Cf;
+}
+void VBase::cuest_potential_from_frame(SharedMatrix V) const {
+    if (!cuest_frame_Q_) return;
+    // V' M, then M^T (V' M), one shell block at a time
+    auto W = std::make_shared<Matrix>(V->rowdim(), V->coldim());
+    double** Vp = V->pointer();
+    double** Wp = W->pointer();
+    for (int s = 0; s < primary_->nshell(); s++) {
+        const int off = primary_->shell(s).function_index();
+        double** Mp = cuest_frame_M_[s]->pointer();
+        for (int i = 0; i < cuest_frame_M_[s]->rowdim(); i++)
+            for (int j = 0; j < cuest_frame_M_[s]->coldim(); j++)
+                C_DAXPY(V->rowdim(), Mp[i][j], &Vp[0][off + i], V->coldim(), &Wp[0][off + j], W->coldim());
+    }
+    V->zero();
+    for (int s = 0; s < primary_->nshell(); s++) {
+        const int off = primary_->shell(s).function_index();
+        double** Mp = cuest_frame_M_[s]->pointer();
+        for (int i = 0; i < cuest_frame_M_[s]->rowdim(); i++)
+            for (int j = 0; j < cuest_frame_M_[s]->coldim(); j++)
+                C_DAXPY(W->coldim(), Mp[i][j], Wp[off + i], 1, Vp[off + j], 1);
+    }
+}
+void VBase::cuest_gradient_from_frame(SharedMatrix grad) const {
+    if (!cuest_frame_Q_) return;
+    auto g = grad->clone();
+    grad->gemm(false, true, 1.0, g, cuest_frame_Q_, 0.0);
+}
+#endif
 void VBase::set_D(std::vector<SharedMatrix> Dvec) {
     if (Dvec.size() > 2) {
         throw PSIEXCEPTION("VBase::set_D: Can only set up to two D vectors.");
@@ -366,6 +479,7 @@ void VBase::initialize() {
     if (options_.get_bool("USE_CUEST")) {
         validate_cuest_xc_components(functional_);
         cuest_common::ensure_cuest_initialized();
+        build_cuest_frame();
 
         cuestXCIntPlanParameters_t xcint_params;
         CHECK_CUEST(cuestParametersCreate(CUEST_XCINTPLAN_PARAMETERS, reinterpret_cast<void**>(&xcint_params)));
@@ -2004,6 +2118,7 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
         }
 
         cudaFree(d_Vxc);
+        cuest_potential_from_frame(V_AO);
 
         // Fold the dense AO-basis potential back into ret[0]'s (possibly
         // symmetry-blocked) SO storage, exactly as the CPU path below does.
@@ -3224,6 +3339,7 @@ SharedMatrix RV::compute_gradient() {
         cudaFree(d_Vxc_grad_atom);
         cudaFree(d_Vxc_grad_grid);
 
+        cuest_gradient_from_frame(grad);
         return grad;
     }
 #endif
@@ -4483,6 +4599,8 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
 
         cudaFree(d_Vxc_a);
         cudaFree(d_Vxc_b);
+        cuest_potential_from_frame(Va_AO);
+        cuest_potential_from_frame(Vb_AO);
 
         // Fold the dense AO-basis potentials back into ret[0]/ret[1]'s (possibly
         // symmetry-blocked) SO storage, exactly as the CPU path below does.
@@ -6317,6 +6435,7 @@ SharedMatrix UV::compute_gradient() {
         cudaFree(d_Vxc_grad_grid_a);
         cudaFree(d_Vxc_grad_grid_b);
 
+        cuest_gradient_from_frame(grad);
         return grad;
     }
 #endif

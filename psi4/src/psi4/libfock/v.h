@@ -100,6 +100,14 @@ class PSI_API VBase {
     /// Vector of GPU matrices of occupied orbitals
     double* d_Coccs_AO_ = nullptr;
     std::vector<uint64_t> d_Cocc_noccs_;
+    /// Orientation Q of the cuEST grid frame x' = Q^T x; null when it is the lab frame
+    SharedMatrix cuest_frame_Q_;
+    /// Per-shell AO rotations M into the cuEST grid frame: C' = M C, V = M^T V' M
+    std::vector<SharedMatrix> cuest_frame_M_;
+    void build_cuest_frame();
+    SharedMatrix cuest_coefficients_to_frame(SharedMatrix C) const;
+    void cuest_potential_from_frame(SharedMatrix V) const;
+    void cuest_gradient_from_frame(SharedMatrix grad) const;
 #endif
     /// Quadrature values obtained during integration
     std::map<std::string, double> quad_values_;

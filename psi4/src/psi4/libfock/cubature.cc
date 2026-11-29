@@ -3802,7 +3802,11 @@ void MolecularGrid::buildGridFromOptions(MolecularGridOptions const &opt, bool i
         cuestAtomGridParameters_t atom_grid_params;
         CHECK_CUEST(cuestParametersCreate(CUEST_ATOMGRID_PARAMETERS, &atom_grid_params));
         uint64_t natom = molecule_->natom();
-        Matrix geom = molecule_->geometry();
+        // cuEST lays its Lebedev spheres along the axes of the geometry it is given, so give it the
+        // geometry in the frame x' = Q^T x of the rotated host spheres. VBase rotates AOs to match.
+        orientation_ = OrientationMgr(molecule_).orientation();
+        Matrix geom("cuEST grid geometry", natom, 3);
+        geom.gemm(false, false, 1.0, molecule_->geometry(), *orientation_, 0.0);
         RadialPruneMgr prune(opt);
 
         std::vector<cuestAtomGrid_t> atom_grids(natom);
