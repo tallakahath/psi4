@@ -391,7 +391,6 @@ SharedMatrix VBase::cuest_coefficients_to_frame(SharedMatrix C) const {
 }
 void VBase::cuest_potential_from_frame(SharedMatrix V) const {
     if (!cuest_frame_Q_) return;
-    // V' M, then M^T (V' M), one shell block at a time
     auto W = std::make_shared<Matrix>(V->rowdim(), V->coldim());
     double** Vp = V->pointer();
     double** Wp = W->pointer();
