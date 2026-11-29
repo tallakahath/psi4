@@ -6,10 +6,6 @@ from addons import uusing
 
 pytestmark = [pytest.mark.psi, pytest.mark.api]
 
-# Psi4 rotates every atomic Lebedev sphere into a molecule-fixed frame, so the
-# quadrature turns with the molecule. cuEST must see the same quadrature:
-# energies are invariant under a rigid rotation and gradients rotate with it.
-
 # methylamine, bohr
 _symbols = ["N", "C", "H", "H", "H", "H", "H"]
 _xyz = np.array([
@@ -37,7 +33,8 @@ _options = {
 _cases = [
     pytest.param("0 1", "b3lyp", {}, id="rks_b3lyp"),
     pytest.param("0 1", "b97m-v", {}, id="rks_b97m-v"),
-    pytest.param("0 1", "b3lyp", {"basis": "6-31g*"}, id="rks_b3lyp_cartesian"),
+    # cuESTJK needs a spherical auxiliary basis, which psi4 does not pair with a Cartesian one
+    pytest.param("0 1", "b3lyp", {"basis": "6-31g*", "scf_type": "direct", "df_scf_guess": False}, id="rks_b3lyp_cartesian"),
     pytest.param("1 2", "b3lyp", {"reference": "uks"}, id="uks_b3lyp"),
 ]
 
@@ -79,4 +76,4 @@ def test_cuest_grid_rotated_matches_cpu(charge_mult, method, extra):
     xyz = _xyz @ _rotation(3).T
     e_gpu, _ = _run(psi4.energy, charge_mult, method, xyz, True, extra)
     e_cpu, _ = _run(psi4.energy, charge_mult, method, xyz, False, extra)
-    assert abs(e_gpu - e_cpu) < 1.0e-5
+    assert abs(e_gpu - e_cpu) < 1.0e-8
