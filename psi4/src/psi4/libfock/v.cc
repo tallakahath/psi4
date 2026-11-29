@@ -790,6 +790,7 @@ void VBase::initialize() {
             cuest_common::freeWorkspace(temporary_workspace);
         }
         CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTPLAN_PARAMETERS, xcint_params));
+        if (options_.get_bool("CUEST_XC_REFERENCE")) build_cuest_xc_reference_plan();
         return;
     }
 #endif
@@ -1348,6 +1349,54 @@ void VBase::print_header() const {
 }
 std::shared_ptr<BlockOPoints> VBase::get_block(int block) { return grid_->blocks()[block]; }
 size_t VBase::nblocks() { return grid_->blocks().size(); }
+#ifdef USING_cuEST
+void VBase::build_cuest_xc_reference_plan() {
+    // Semilocal parts only: hybrid exchange is cuEST J/K's, VV10 its nonlocal plan's.
+    static const std::map<std::string, cuestXCIntPlanParametersFunctional_t> functionals = {
+        {"B3LYP", CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_B3LYP1},
+        {"B3LYP5", CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_B3LYP5},
+        {"BLYP", CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_BLYP},
+        {"PBE", CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_PBE},
+        {"PBE0", CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_PBE0},
+        {"M06-L", CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_M06L},
+        {"R2SCAN", CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_R2SCAN},
+        {"B97M-V", CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_B97MV},
+        {"WB97X", CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_WB97X},
+        {"WB97X-V", CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_WB97XV},
+        {"WB97M-V", CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_WB97MV},
+        {"WB97M-D3BJ", CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_WB97MV},
+        {"CAM-B3LYP", CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_CAMB3LYP},
+        {"HSE06", CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_HSE06},
+        {"M06", CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_M06},
+        {"M06-2X", CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_M062X},
+        {"WB97X-D", CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_WB97XD},
+        {"WB97X-D3", CUEST_XCINTPLAN_PARAMETERS_FUNCTIONAL_WB97XD3},
+    };
+    std::string name = functional_->name();
+    std::transform(name.begin(), name.end(), name.begin(), ::toupper);
+    const auto found = functionals.find(name);
+    if (found == functionals.end()) {
+        throw PSIEXCEPTION("CUEST_XC_REFERENCE: no cuEST built-in functional for " + functional_->name() + ".");
+    }
+    cuestXCIntPlanParameters_t xcint_params;
+    CHECK_CUEST(cuestParametersCreate(CUEST_XCINTPLAN_PARAMETERS, reinterpret_cast<void**>(&xcint_params)));
+    const int32_t nthreads = num_threads_;
+    CHECK_CUEST(cuestParametersConfigure(CUEST_XCINTPLAN_PARAMETERS, xcint_params,
+                                         CUEST_XCINTPLAN_PARAMETERS_NUM_THREADS, &nthreads, sizeof(nthreads)));
+    cuestWorkspaceDescriptor_t persistent_descriptor{};
+    cuestWorkspaceDescriptor_t temporary_descriptor{};
+    CHECK_CUEST(cuestXCIntPlanCreateWorkspaceQuery(cuest_handle, primary_->cuest_basis(), grid_->cuest_grid(),
+                                                   found->second, xcint_params, &persistent_descriptor,
+                                                   &temporary_descriptor, nullptr));
+    cuest_xc_reference_ws_ptr_ = cuest_common::allocateWorkspace(&persistent_descriptor);
+    cuestWorkspace_t* temporary_workspace = cuest_common::allocateWorkspace(&temporary_descriptor);
+    CHECK_CUEST(cuestXCIntPlanCreate(cuest_handle, primary_->cuest_basis(), grid_->cuest_grid(), found->second,
+                                     xcint_params, cuest_xc_reference_ws_ptr_, temporary_workspace,
+                                     &cuest_xc_reference_plan_));
+    cuest_common::freeWorkspace(temporary_workspace);
+    CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTPLAN_PARAMETERS, xcint_params));
+}
+#endif
 void VBase::finalize() { grid_.reset();
 #ifdef USING_cuEST
     if (d_Coccs_AO_ != nullptr) {
@@ -1370,6 +1419,14 @@ void VBase::finalize() { grid_.reset();
     if (cuest_vv10_xcint_ws_ptr_ != nullptr) {
         cuest_common::freeWorkspace(cuest_vv10_xcint_ws_ptr_);
         cuest_vv10_xcint_ws_ptr_ = nullptr;
+    }
+    if (cuest_xc_reference_plan_ != nullptr) {
+        CHECK_CUEST(cuestXCIntPlanDestroy(cuest_xc_reference_plan_));
+        cuest_xc_reference_plan_ = nullptr;
+    }
+    if (cuest_xc_reference_ws_ptr_ != nullptr) {
+        cuest_common::freeWorkspace(cuest_xc_reference_ws_ptr_);
+        cuest_xc_reference_ws_ptr_ = nullptr;
     }
 #endif
 }
@@ -2331,6 +2388,29 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
         quad_values_["RHO_A"] = integrated_density;
         quad_values_["RHO_B"] = integrated_density;
         quad_values_["VV10"] = 0.0;
+
+        if (cuest_xc_reference_plan_) {
+            cuestXCPotentialRKSComputeParameters_t reference_parameters;
+            CHECK_CUEST(cuestParametersCreate(CUEST_XCPOTENTIALRKSCOMPUTE_PARAMETERS, &reference_parameters));
+            double reference_energy = 0.0;
+            CHECK_CUEST(cuestXCPotentialRKSComputeWorkspaceQuery(
+                cuest_handle, cuest_xc_reference_plan_, reference_parameters, &variable_buffersize_descriptor,
+                &temporary_workspace_descriptor, d_Cocc_noccs_[0], d_Coccs_AO_, &reference_energy, d_Vxc));
+            temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
+            CHECK_CUEST(cuestXCPotentialRKSCompute(cuest_handle, cuest_xc_reference_plan_, reference_parameters,
+                                                   &variable_buffersize_descriptor, temporary_workspace,
+                                                   d_Cocc_noccs_[0], d_Coccs_AO_, &reference_energy, d_Vxc));
+            cuest_common::freeWorkspace(temporary_workspace);
+            CHECK_CUEST(cuestParametersDestroy(CUEST_XCPOTENTIALRKSCOMPUTE_PARAMETERS, reference_parameters));
+            auto V_reference = std::make_shared<Matrix>("V reference", nbf_, nbf_);
+            err = cudaMemcpy(V_reference->get_pointer(0), d_Vxc, nbf2 * sizeof(double), cudaMemcpyDeviceToHost);
+            if (err != cudaSuccess) throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
+            V_reference->subtract(V_AO);
+            outfile->Printf("    cuEST reference XC: E = %20.12f  dE = %10.3e  max|dV| = %10.3e\n", reference_energy,
+                            reference_energy - Exc, V_reference->absmax());
+            quad_values_["CUEST REFERENCE FUNCTIONAL"] = reference_energy;
+            quad_values_["CUEST REFERENCE MAX DV"] = V_reference->absmax();
+        }
 
         if (functional_->needs_vv10()) {
         
@@ -3711,6 +3791,27 @@ SharedMatrix RV::compute_gradient() {
         err = cudaMemcpy(grad_atom_from_grid->get_pointer(0), d_Vxc_grad_atom, 3 * natom * sizeof(double), cudaMemcpyDeviceToHost);
         grad->add(grad_atom_from_grid);
         grad->scale(2.0);
+
+        if (cuest_xc_reference_plan_) {
+            cuestXCDerivativeRKSComputeParameters_t reference_parameters;
+            CHECK_CUEST(cuestParametersCreate(CUEST_XCDERIVATIVERKSCOMPUTE_PARAMETERS, &reference_parameters));
+            CHECK_CUEST(cuestXCDerivativeRKSComputeWorkspaceQuery(
+                cuest_handle, cuest_xc_reference_plan_, reference_parameters, &variable_buffersize_descriptor,
+                &temporary_workspace_descriptor, d_Cocc_noccs_[0], d_Coccs_AO_, d_Vxc_grad_atom));
+            temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
+            CHECK_CUEST(cuestXCDerivativeRKSCompute(cuest_handle, cuest_xc_reference_plan_, reference_parameters,
+                                                    &variable_buffersize_descriptor, temporary_workspace,
+                                                    d_Cocc_noccs_[0], d_Coccs_AO_, d_Vxc_grad_atom));
+            cuest_common::freeWorkspace(temporary_workspace);
+            CHECK_CUEST(cuestParametersDestroy(CUEST_XCDERIVATIVERKSCOMPUTE_PARAMETERS, reference_parameters));
+            SharedMatrix grad_reference = grad->clone();
+            err = cudaMemcpy(grad_reference->get_pointer(0), d_Vxc_grad_atom, 3 * natom * sizeof(double),
+                             cudaMemcpyDeviceToHost);
+            if (err != cudaSuccess) throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_gradient");
+            grad_reference->subtract(grad);
+            outfile->Printf("    cuEST reference XC gradient: max|dG| = %10.3e\n", grad_reference->absmax());
+            quad_values_["CUEST REFERENCE MAX DG"] = grad_reference->absmax();
+        }
 
         if (functional_->needs_vv10()) {
             // ACS: this could be relaxed to a warning about noisy gradient instead
