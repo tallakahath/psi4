@@ -3239,6 +3239,8 @@ void cuESTJKGrad::compute_df_gradient() {
     nocc[1] = nb;
 
     bool restricted = (Ca_ == Cb_);
+    // A J-only plan (integral-direct or Grid-K) rejects a nonzero exchange scale.
+    const double k_scale = std::dynamic_pointer_cast<cuESTJK>(jk_)->df_plan_has_exchange() ? x_alpha_ : 0.0;
 
     double* d_grad = nullptr;
     cudaMalloc(reinterpret_cast<void**>(&d_grad), sizeof(double) * 3 * natom);
@@ -3279,7 +3281,7 @@ void cuESTJKGrad::compute_df_gradient() {
             variableBufferSize,
             0.5,
             d_D,
-            1.0 * x_alpha_,
+            1.0 * k_scale,
             1,
             nocc.data(),
             d_C,
@@ -3295,7 +3297,7 @@ void cuESTJKGrad::compute_df_gradient() {
             temporaryWorkspace,
             0.5,
             d_D,
-            1.0 * x_alpha_,
+            1.0 * k_scale,
             1,
             nocc.data(),
             d_C,
@@ -3335,7 +3337,7 @@ void cuESTJKGrad::compute_df_gradient() {
             variableBufferSize,
             0.5,
             d_D,
-            0.5 * x_alpha_,
+            0.5 * k_scale,
             2,
             nocc.data(),
             d_C,
@@ -3351,7 +3353,7 @@ void cuESTJKGrad::compute_df_gradient() {
             temporaryWorkspace,
             0.5,
             d_D,
-            0.5 * x_alpha_,
+            0.5 * k_scale,
             2,
             nocc.data(),
             d_C,
