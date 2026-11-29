@@ -285,6 +285,38 @@ def test_dftd3_findif_hessian(name_hint, level_hint, ref, monkeypatch):
     assert compare_values(ref, hess, 7, f"{name_hint} {level_hint} findif3 vs findif5 Hessian")
 
 
+# dftd4 3.x python API: DampingParam(method="wb97m-rev") on benzene, Eh
+benzene_wb97mrev_dftd4 = -0.013214449896066283
+
+
+@uusing("dftd4")
+def test_wb97m_d4rev_dispersion():
+    """wB97M-D4REV (Friede et al. JCTC 2023, SI Table S1) matches dftd4's wb97m-rev parameter set"""
+    from psi4.driver.procrouting.empirical_dispersion import EmpiricalDispersion
+
+    mol = psi4.geometry("""
+    C  -0.153025620000  -0.775737350000   1.143203710000
+    C  -0.254034110000  -1.361900920000  -0.113104200000
+    C  -0.101008490000  -0.586163560000  -1.256307910000
+    C   0.153025620000   0.775737350000  -1.143203710000
+    C   0.254034110000   1.361900920000   0.113104200000
+    C   0.101008490000   0.586163560000   1.256307910000
+    H  -0.273024140000  -1.384049380000   2.039672800000
+    H  -0.453240720000  -2.429866390000  -0.201797430000
+    H  -0.180216580000  -1.045817010000  -2.241470230000
+    H   0.273024140000   1.384049380000  -2.039672800000
+    H   0.453240720000   2.429866390000   0.201797430000
+    H   0.180216580000   1.045817010000   2.241470230000
+    symmetry c1
+    no_com
+    no_reorient
+    """)
+
+    disp = EmpiricalDispersion(name_hint="wb97m-d4rev")
+    assert disp.dashlevel == "d4bjeeqatm"
+    assert compare_values(benzene_wb97mrev_dftd4, disp.compute_energy(mol), 10, "wB97M-D4REV dispersion energy")
+
+
 def test_libdisp_hessian_findif():
     from psi4.driver.procrouting.empirical_dispersion import EmpiricalDispersion
 
