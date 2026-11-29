@@ -29,6 +29,7 @@
 #include "psi4/pybind11.h"
 
 #include "psi4/libfock/jk.h"
+#include "psi4/libfock/cuESTGridKJK.h"
 #include "psi4/libfock/soscf.h"
 #include "psi4/lib3index/denominator.h"
 #include "psi4/lib3index/dftensor.h"
@@ -202,6 +203,12 @@ void export_fock(py::module &m) {
         .def("set_COSX_grid", &CompositeJK::set_COSX_grid, "Set grid to use for COSX for this SCF iteration.")
         .def("get_COSX_grid", &CompositeJK::get_COSX_grid, "Return grid used for COSX for this SCF iteration.")
         .def("get_snLinK_max_am", &CompositeJK::get_snLinK_max_am, "Return maximum AM supported by current GauXC instance, if GauXC support is enabled.");
+
+#ifdef USING_cuEST
+    py::class_<cuESTGridKJK, std::shared_ptr<cuESTGridKJK>, JK>(m, "cuESTGridKJK", "cuEST DF-J with Grid-K exchange")
+        .def("set_COSX_grid", &cuESTGridKJK::set_COSX_grid, "Set grid to use for Grid-K exchange for this SCF iteration.")
+        .def("get_COSX_grid", &cuESTGridKJK::get_COSX_grid, "Return grid used for Grid-K exchange for this SCF iteration.");
+#endif
 
     py::class_<scf::SADGuess, std::shared_ptr<scf::SADGuess>>(m, "SADGuess", "docstring")
         .def_static("build_SAD",
