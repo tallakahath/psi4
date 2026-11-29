@@ -31,6 +31,7 @@
 #ifdef USING_cuEST
 
 #include "cuESTCommon.h"
+#include "cuESTFrame.h"
 #include "cubature.h"
 
 #include "psi4/libmints/matrix.h"
@@ -79,14 +80,33 @@ std::string cuESTGridKJK::grid_key(const std::string& grid) const {
 void cuESTGridKJK::preiterations() {
     cuESTJK::preiterations();
 
+    frame_ = std::make_shared<cuest_frame::Frame>(primary_);
+    cuestAOPairList_t pair_list = cuest_pair_list_;
     cuestWorkspaceDescriptor_t persistent{}, temporary{};
+    cuestWorkspace_t* temporary_ws = nullptr;
+    if (frame_->active()) {
+        const uint64_t natom = primary_->molecule()->natom();
+        auto geom = frame_->geometry();
+        cuestAOPairListParameters_t pair_params;
+        CHECK_CUEST(cuestParametersCreate(CUEST_AOPAIRLIST_PARAMETERS, reinterpret_cast<void**>(&pair_params)));
+        CHECK_CUEST(cuestAOPairListCreateWorkspaceQuery(cuest_handle, cuest_primary_basis_, natom, geom->pointer()[0],
+                                                        pq_threshold_, pair_params, &persistent, &temporary, nullptr));
+        frame_pair_list_ws_ = cuest_common::allocateWorkspace(&persistent);
+        temporary_ws = cuest_common::allocateWorkspace(&temporary);
+        CHECK_CUEST(cuestAOPairListCreate(cuest_handle, cuest_primary_basis_, natom, geom->pointer()[0], pq_threshold_,
+                                          pair_params, frame_pair_list_ws_, temporary_ws, &frame_pair_list_));
+        cuest_common::freeWorkspace(temporary_ws);
+        CHECK_CUEST(cuestParametersDestroy(CUEST_AOPAIRLIST_PARAMETERS, pair_params));
+        pair_list = frame_pair_list_;
+    }
+
     cuestOEIntPlanParameters_t oe_params;
     CHECK_CUEST(cuestParametersCreate(CUEST_OEINTPLAN_PARAMETERS, reinterpret_cast<void**>(&oe_params)));
-    CHECK_CUEST(cuestOEIntPlanCreateWorkspaceQuery(cuest_handle, cuest_primary_basis_, cuest_pair_list_, oe_params,
+    CHECK_CUEST(cuestOEIntPlanCreateWorkspaceQuery(cuest_handle, cuest_primary_basis_, pair_list, oe_params,
                                                    &persistent, &temporary, nullptr));
     oe_plan_ws_ = cuest_common::allocateWorkspace(&persistent);
-    cuestWorkspace_t* temporary_ws = cuest_common::allocateWorkspace(&temporary);
-    CHECK_CUEST(cuestOEIntPlanCreate(cuest_handle, cuest_primary_basis_, cuest_pair_list_, oe_params, oe_plan_ws_,
+    temporary_ws = cuest_common::allocateWorkspace(&temporary);
+    CHECK_CUEST(cuestOEIntPlanCreate(cuest_handle, cuest_primary_basis_, pair_list, oe_params, oe_plan_ws_,
                                      temporary_ws, &oe_plan_));
     cuest_common::freeWorkspace(temporary_ws);
     CHECK_CUEST(cuestParametersDestroy(CUEST_OEINTPLAN_PARAMETERS, oe_params));
@@ -201,6 +221,7 @@ void cuESTGridKJK::compute_JK() {
     cudaMalloc(reinterpret_cast<void**>(&d_D), nD * nbf2 * sizeof(double));
     cudaMalloc(reinterpret_cast<void**>(&d_K), nD * nbf2 * sizeof(double));
     cudaMemcpy(d_D, host.data(), nD * nbf2 * sizeof(double), cudaMemcpyHostToDevice);
+    frame_->density_to_frame(d_D, nD);
 
     cuestWorkspaceDescriptor_t temporary{};
     cuestWorkspace_t* temporary_ws = nullptr;
@@ -231,6 +252,7 @@ void cuESTGridKJK::compute_JK() {
     cudaDeviceSynchronize();
     auto t2 = std::chrono::high_resolution_clock::now();
 
+    frame_->potential_from_frame(d_K, nD);
     cudaMemcpy(host.data(), d_K, nD * nbf2 * sizeof(double), cudaMemcpyDeviceToHost);
     for (size_t N = 0; N < nD; N++) std::memcpy(K_ao_[N]->get_pointer(), host.data() + N * nbf2, nbf2 * sizeof(double));
 
@@ -263,6 +285,7 @@ SharedMatrix cuESTGridKJK::exchange_gradient(const std::vector<SharedMatrix>& D,
     cudaMalloc(reinterpret_cast<void**>(&d_D), nD * nbf2 * sizeof(double));
     cudaMalloc(reinterpret_cast<void**>(&d_grad), nD * natom * 3 * sizeof(double));
     cudaMemcpy(d_D, host.data(), nD * nbf2 * sizeof(double), cudaMemcpyHostToDevice);
+    frame_->density_to_frame(d_D, nD);
 
     cuestGridKSymmetricExchangeDerivativeComputeParameters_t params;
     CHECK_CUEST(cuestParametersCreate(CUEST_GRIDKSYMMETRICEXCHANGEDERIVATIVECOMPUTE_PARAMETERS,
@@ -288,6 +311,7 @@ SharedMatrix cuESTGridKJK::exchange_gradient(const std::vector<SharedMatrix>& D,
     double* gp = grad->get_pointer();
     for (size_t N = 0; N < nD; N++)
         for (size_t k = 0; k < natom * 3; k++) gp[k] += scale[N] * g[N * natom * 3 + k];
+    frame_->gradient_from_frame(*grad);
 
     if (bench_) {
         outfile->Printf("    cuESTGridKJK exchange_gradient: K=%8.2fms grid=%s\n",
@@ -309,6 +333,14 @@ void cuESTGridKJK::destroy_gridk_objects() {
     if (oe_plan_ws_) {
         cuest_common::freeWorkspace(oe_plan_ws_);
         oe_plan_ws_ = nullptr;
+    }
+    if (frame_pair_list_) {
+        CHECK_CUEST(cuestAOPairListDestroy(frame_pair_list_));
+        frame_pair_list_ = nullptr;
+    }
+    if (frame_pair_list_ws_) {
+        cuest_common::freeWorkspace(frame_pair_list_ws_);
+        frame_pair_list_ws_ = nullptr;
     }
 }
 

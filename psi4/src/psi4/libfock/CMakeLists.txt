@@ -2,6 +2,7 @@ list(APPEND sources
   CDJK.cc
   CompositeJK.cc
   cuESTDirectJK.cc
+  cuESTFrame.cc
   cuESTGridKJK.cc
   cuESTJK.cc
   cuESTLinalg.cc
