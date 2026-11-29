@@ -224,6 +224,8 @@ struct CuestXCDeviceWorkspace {
     CuestXCDeviceBuffer f, f_rho, f_gamma, f_tau;
     CuestXCDeviceBuffer full_f, full_f_rho, full_f_gamma, full_f_tau;
     CuestXCDeviceBuffer potential_a, potential_b, energy_density;
+    CuestXCDeviceBuffer kernel_v2rr, kernel_v2rs, kernel_v2ss, kernel_vs, part_v2rr, part_v2rs, part_v2ss;
+    CuestXCDeviceBuffer response;
     CuestXCDeviceBuffer reduce_scratch, reduce_out;
 };
 
@@ -399,6 +401,121 @@ void evaluate_cuest_xc_device_polarized(const std::shared_ptr<SuperFunctional>& 
     Exc = host_out[0];
     integrated_density_a = host_out[1];
     integrated_density_b = host_out[2];
+}
+
+// Ground-state derivatives the singlet RKS response needs, accumulated over the functional's
+// components: v2rho2 and, for a GGA, v2rhosigma, v2sigma2 and vsigma (LibXC unpolarized, in the
+// total density). The GGA fields are null for an LDA.
+struct CuestXCKernel {
+    double* v2rr = nullptr;
+    double* v2rs = nullptr;
+    double* v2ss = nullptr;
+    double* vs = nullptr;
+};
+
+CuestXCKernel cuest_xc_kernel_buffers(size_t npoints, bool gga) {
+    auto& workspace = cuest_xc_workspace();
+    CuestXCKernel kernel{workspace.kernel_v2rr.ensure(npoints), workspace.kernel_v2rs.ensure(gga ? npoints : 0),
+                         workspace.kernel_v2ss.ensure(gga ? npoints : 0), workspace.kernel_vs.ensure(gga ? npoints : 0)};
+    return kernel;
+}
+
+void validate_cuest_xc_response(const std::shared_ptr<SuperFunctional>& functional) {
+    for (const auto& components : {functional->x_functionals(), functional->c_functionals()}) {
+        for (const auto& component : components) {
+            if (component->is_meta()) throw PSIEXCEPTION("Vx: RKS does not support rotated V builds for MGGA's");
+        }
+    }
+}
+
+CuestXCKernel evaluate_cuest_xc_kernel_device(const std::shared_ptr<SuperFunctional>& functional, size_t npoints,
+                                              size_t ncomponents, const double* density) {
+    const bool gga = ncomponents >= 4;
+    auto& workspace = cuest_xc_workspace();
+    CuestXCDeviceBufferRef rho(workspace.rho, npoints), gamma(workspace.gamma, gga ? npoints : 0);
+    double* vrho = workspace.f_rho.ensure(npoints);
+    double* vs = workspace.f_gamma.ensure(npoints);
+    double* v2rr = workspace.part_v2rr.ensure(npoints);
+    double* v2rs = workspace.part_v2rs.ensure(npoints);
+    double* v2ss = workspace.part_v2ss.ensure(npoints);
+    auto kernel = cuest_xc_kernel_buffers(npoints, gga);
+
+    check_cuest_xc_cuda(cuest_xc_prepare_inputs(npoints, ncomponents, density, rho.get(), gamma.get(), nullptr),
+                        "CUDA LibXC input preparation");
+    for (double* field : {kernel.v2rr, kernel.v2rs, kernel.v2ss, kernel.vs}) {
+        if (field) check_cuest_xc_cuda(cudaMemset(field, 0, npoints * sizeof(double)), "CUDA LibXC kernel initialization");
+    }
+    for (const auto& components : {functional->x_functionals(), functional->c_functionals()}) {
+        for (const auto& component : components) {
+            auto* xc_functional = static_cast<LibXCFunctional*>(component.get())->xc_functional_device();
+            if (component->is_gga()) {
+                xc_gga_vxc_fxc(xc_functional, npoints, rho.get(), gamma.get(), vrho, vs, v2rr, v2rs, v2ss);
+                check_cuest_xc_cuda(cuest_xc_accumulate_fxc(npoints, component->alpha(), v2rr, v2rs, v2ss, vs,
+                                                            kernel.v2rr, kernel.v2rs, kernel.v2ss, kernel.vs),
+                                    "CUDA LibXC kernel accumulation");
+            } else {
+                xc_lda_fxc(xc_functional, npoints, rho.get(), v2rr);
+                check_cuest_xc_cuda(cuest_xc_accumulate_fxc(npoints, component->alpha(), v2rr, nullptr, nullptr,
+                                                            nullptr, kernel.v2rr, nullptr, nullptr, nullptr),
+                                    "CUDA LibXC kernel accumulation");
+            }
+        }
+    }
+    return kernel;
+}
+
+// Host LibXC counterpart of the above, for checking the device kernel. Grid-sized arrays cross
+// the bus in both directions here.
+CuestXCKernel evaluate_cuest_xc_kernel_host(const std::shared_ptr<SuperFunctional>& functional, size_t npoints,
+                                            size_t ncomponents, const double* density) {
+    const bool gga = ncomponents >= 4;
+    std::vector<double> d(npoints * ncomponents);
+    check_cuest_xc_cuda(cudaMemcpy(d.data(), density, d.size() * sizeof(double), cudaMemcpyDeviceToHost),
+                        "cuEST density download");
+    std::vector<double> rho(npoints), gamma(gga ? npoints : 0);
+    for (size_t p = 0; p < npoints; ++p) {
+        const double* v = d.data() + ncomponents * p;
+        rho[p] = 2.0 * v[0];
+        if (gga) gamma[p] = 4.0 * (v[1] * v[1] + v[2] * v[2] + v[3] * v[3]);
+    }
+    std::vector<double> vrho(npoints), vs(npoints), v2rr(npoints), v2rs(npoints), v2ss(npoints);
+    std::vector<double> k_v2rr(npoints, 0.0), k_v2rs(gga ? npoints : 0, 0.0), k_v2ss(gga ? npoints : 0, 0.0),
+        k_vs(gga ? npoints : 0, 0.0);
+    for (const auto& components : {functional->x_functionals(), functional->c_functionals()}) {
+        for (const auto& component : components) {
+            auto* xc_functional = static_cast<LibXCFunctional*>(component.get())->xc_functional();
+            const double alpha = component->alpha();
+            if (component->is_gga()) {
+                xc_gga_vxc_fxc(xc_functional, npoints, rho.data(), gamma.data(), vrho.data(), vs.data(),
+                               v2rr.data(), v2rs.data(), v2ss.data());
+                for (size_t p = 0; p < npoints; ++p) {
+                    if (!(std::isfinite(v2rr[p]) && std::isfinite(v2rs[p]) && std::isfinite(v2ss[p]) &&
+                          std::isfinite(vs[p])))
+                        continue;
+                    k_v2rr[p] += alpha * v2rr[p];
+                    k_v2rs[p] += alpha * v2rs[p];
+                    k_v2ss[p] += alpha * v2ss[p];
+                    k_vs[p] += alpha * vs[p];
+                }
+            } else {
+                xc_lda_fxc(xc_functional, npoints, rho.data(), v2rr.data());
+                for (size_t p = 0; p < npoints; ++p) {
+                    if (std::isfinite(v2rr[p])) k_v2rr[p] += alpha * v2rr[p];
+                }
+            }
+        }
+    }
+    auto kernel = cuest_xc_kernel_buffers(npoints, gga);
+    const auto upload = [&](double* dst, const std::vector<double>& src) {
+        if (dst)
+            check_cuest_xc_cuda(cudaMemcpy(dst, src.data(), npoints * sizeof(double), cudaMemcpyHostToDevice),
+                                "CUDA LibXC kernel upload");
+    };
+    upload(kernel.v2rr, k_v2rr);
+    upload(kernel.v2rs, k_v2rs);
+    upload(kernel.v2ss, k_v2ss);
+    upload(kernel.vs, k_vs);
+    return kernel;
 }
 #endif
 
@@ -2700,8 +2817,118 @@ std::vector<SharedMatrix> RV::compute_fock_derivatives() {
     return Vx;
 }
 
+#ifdef USING_Libxc_CUDA
+void RV::compute_Vx_cuest(const std::vector<SharedMatrix>& Dx, const std::vector<SharedMatrix>& ret) {
+    cuest_common::ensure_cuest_initialized();
+    if (d_Cocc_noccs_.size() != 1) throw PSIEXCEPTION("Vx: RKS should have only one Cocc Matrix");
+    validate_cuest_xc_response(functional_);
+
+    const size_t nbf2 = (size_t)nbf_ * (size_t)nbf_;
+    cuestWorkspaceDescriptor_t temporary_workspace_descriptor;
+    cuestWorkspaceDescriptor_t variable_buffersize_descriptor{0, 2000000000};
+    cuestWorkspace_t* temporary_workspace = nullptr;
+
+    uint64_t npoints;
+    CHECK_CUEST(cuestQuery(cuest_handle, CUEST_MOLECULARGRID, grid_->cuest_grid(), CUEST_MOLECULARGRID_NUM_POINT,
+                           &npoints, sizeof(uint64_t)));
+
+    double* d_weights = nullptr;
+    check_cuest_xc_cuda(cudaMalloc((void**)&d_weights, npoints * sizeof(double)), "cudaMalloc in RV::compute_Vx");
+    cuestXCIntegrationWeightComputeParameters_t weight_compute_parameters;
+    CHECK_CUEST(cuestParametersCreate(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, &weight_compute_parameters));
+    CHECK_CUEST(cuestXCIntegrationWeightComputeWorkspaceQuery(
+        cuest_handle, cuest_xcint_plan_, CUEST_XCINTEGRATIONWEIGHT_PARAMETERS_WEIGHTTYPE_TOTAL,
+        weight_compute_parameters, &temporary_workspace_descriptor, d_weights));
+    temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
+    CHECK_CUEST(cuestXCIntegrationWeightCompute(cuest_handle, cuest_xcint_plan_,
+                                                CUEST_XCINTEGRATIONWEIGHT_PARAMETERS_WEIGHTTYPE_TOTAL,
+                                                weight_compute_parameters, temporary_workspace, d_weights));
+    CHECK_CUEST(cuestParametersDestroy(CUEST_XCINTEGRATIONWEIGHTCOMPUTE_PARAMETERS, weight_compute_parameters));
+    cuest_common::freeWorkspace(temporary_workspace);
+
+    const bool gga = functional_->ansatz() >= 1;
+    const auto approximation =
+        gga ? CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_GGA : CUEST_XCADVANCED_PARAMETERS_APPROXIMATION_LDA;
+    const uint64_t ncomponents = gga ? 4 : 1;
+
+    double* d_rho = nullptr;
+    check_cuest_xc_cuda(cudaMalloc((void**)&d_rho, npoints * ncomponents * sizeof(double)),
+                        "cudaMalloc in RV::compute_Vx");
+    cuestXCDensityComputeParameters_t density_compute_parameters;
+    CHECK_CUEST(cuestParametersCreate(CUEST_XCDENSITYCOMPUTE_PARAMETERS, &density_compute_parameters));
+    CHECK_CUEST(cuestXCDensityComputeWorkspaceQuery(cuest_handle, cuest_xcint_plan_, approximation,
+                                                    density_compute_parameters, &variable_buffersize_descriptor,
+                                                    &temporary_workspace_descriptor, d_Cocc_noccs_[0], d_Coccs_AO_,
+                                                    d_rho));
+    temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
+    CHECK_CUEST(cuestXCDensityCompute(cuest_handle, cuest_xcint_plan_, approximation, density_compute_parameters,
+                                      &variable_buffersize_descriptor, temporary_workspace, d_Cocc_noccs_[0],
+                                      d_Coccs_AO_, d_rho));
+    CHECK_CUEST(cuestParametersDestroy(CUEST_XCDENSITYCOMPUTE_PARAMETERS, density_compute_parameters));
+    cuest_common::freeWorkspace(temporary_workspace);
+
+    timer_on(cuest_xc_on_device() ? "cuEST XC: CUDA LibXC Kernel" : "cuEST XC: Host Kernel");
+    const auto kernel = cuest_xc_on_device()
+                            ? evaluate_cuest_xc_kernel_device(functional_, npoints, ncomponents, d_rho)
+                            : evaluate_cuest_xc_kernel_host(functional_, npoints, ncomponents, d_rho);
+    timer_off(cuest_xc_on_device() ? "cuEST XC: CUDA LibXC Kernel" : "cuEST XC: Host Kernel");
+
+    // rho_x = phi^T D_x phi comes from the nonsymmetric density with left = identity, right = D_x.
+    auto identity = std::make_shared<Matrix>("I", nbf_, nbf_);
+    identity->identity();
+    double *d_identity = nullptr, *d_Dx = nullptr, *d_Vx = nullptr;
+    check_cuest_xc_cuda(cudaMalloc((void**)&d_identity, nbf2 * sizeof(double)), "cudaMalloc in RV::compute_Vx");
+    check_cuest_xc_cuda(cudaMalloc((void**)&d_Dx, nbf2 * sizeof(double)), "cudaMalloc in RV::compute_Vx");
+    check_cuest_xc_cuda(cudaMalloc((void**)&d_Vx, nbf2 * sizeof(double)), "cudaMalloc in RV::compute_Vx");
+    check_cuest_xc_cuda(cudaMemcpy(d_identity, identity->get_pointer(0), nbf2 * sizeof(double), cudaMemcpyHostToDevice),
+                        "identity upload in RV::compute_Vx");
+    auto& workspace = cuest_xc_workspace();
+    double* d_response = workspace.response.ensure(npoints * ncomponents);
+    double* d_potential = workspace.potential_a.ensure(npoints * ncomponents);
+
+    cuestXCNonsymmetricDensityComputeParameters_t nonsymmetric_parameters;
+    CHECK_CUEST(cuestParametersCreate(CUEST_XCNONSYMMETRICDENSITYCOMPUTE_PARAMETERS, &nonsymmetric_parameters));
+    cuestXCPotentialComputeParameters_t potential_compute_parameters;
+    CHECK_CUEST(cuestParametersCreate(CUEST_XCPOTENTIALCOMPUTE_PARAMETERS, &potential_compute_parameters));
+    for (size_t i = 0; i < Dx.size(); ++i) {
+        check_cuest_xc_cuda(cudaMemcpy(d_Dx, Dx[i]->get_pointer(0), nbf2 * sizeof(double), cudaMemcpyHostToDevice),
+                            "D_x upload in RV::compute_Vx");
+        CHECK_CUEST(cuestXCNonsymmetricDensityComputeWorkspaceQuery(
+            cuest_handle, cuest_xcint_plan_, approximation, nonsymmetric_parameters, &variable_buffersize_descriptor,
+            &temporary_workspace_descriptor, nbf_, d_identity, d_Dx, d_response));
+        temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
+        CHECK_CUEST(cuestXCNonsymmetricDensityCompute(cuest_handle, cuest_xcint_plan_, approximation,
+                                                      nonsymmetric_parameters, &variable_buffersize_descriptor,
+                                                      temporary_workspace, nbf_, d_identity, d_Dx, d_response));
+        cuest_common::freeWorkspace(temporary_workspace);
+
+        check_cuest_xc_cuda(cuest_xc_pack_response_rks(npoints, ncomponents, d_weights, d_rho, d_response,
+                                                       kernel.v2rr, kernel.v2rs, kernel.v2ss, kernel.vs,
+                                                       v2_rho_cutoff_, d_potential),
+                            "CUDA response packing");
+
+        CHECK_CUEST(cuestXCPotentialComputeWorkspaceQuery(cuest_handle, cuest_xcint_plan_, approximation,
+                                                          potential_compute_parameters, &variable_buffersize_descriptor,
+                                                          &temporary_workspace_descriptor, d_potential, d_Vx));
+        temporary_workspace = cuest_common::allocateWorkspace(&temporary_workspace_descriptor);
+        CHECK_CUEST(cuestXCPotentialCompute(cuest_handle, cuest_xcint_plan_, approximation,
+                                            potential_compute_parameters, &variable_buffersize_descriptor,
+                                            temporary_workspace, d_potential, d_Vx));
+        cuest_common::freeWorkspace(temporary_workspace);
+        check_cuest_xc_cuda(cudaMemcpy(ret[i]->get_pointer(0), d_Vx, nbf2 * sizeof(double), cudaMemcpyDeviceToHost),
+                            "Vx download in RV::compute_Vx");
+    }
+    CHECK_CUEST(cuestParametersDestroy(CUEST_XCNONSYMMETRICDENSITYCOMPUTE_PARAMETERS, nonsymmetric_parameters));
+    CHECK_CUEST(cuestParametersDestroy(CUEST_XCPOTENTIALCOMPUTE_PARAMETERS, potential_compute_parameters));
+    cudaFree(d_identity);
+    cudaFree(d_Dx);
+    cudaFree(d_Vx);
+    cudaFree(d_rho);
+    cudaFree(d_weights);
+}
+#endif
+
 void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix> ret, bool singlet) {
-    throw_if_cuest_unsupported("The RKS XC response kernel (compute_Vx; used by TDDFT and CPHF response properties)");
     timer_on("RV: Form Vx");
 
     // => Validate object / inputs <=
@@ -2715,6 +2942,33 @@ void RV::compute_Vx_full(std::vector<SharedMatrix> Dx, std::vector<SharedMatrix>
     if (functional_->needs_vv10()) {
         throw PSIEXCEPTION("Vx: RKS cannot compute VV10 Vx contribution.");
     }
+
+#ifdef USING_Libxc_CUDA
+    if (options_.get_bool("USE_CUEST") && singlet) {
+        std::vector<SharedMatrix> Dx_AO, Vx_AO;
+        for (const auto& D : Dx) {
+            if (D->nirrep() != 1) {
+                auto D_AO = std::make_shared<Matrix>("D AO temp", nbf_, nbf_);
+                D_AO->remove_symmetry(D, USO2AO_);
+                Dx_AO.push_back(D_AO);
+            } else {
+                Dx_AO.push_back(D);
+            }
+            Vx_AO.push_back(std::make_shared<Matrix>("Vx AO Temp", nbf_, nbf_));
+        }
+        compute_Vx_cuest(Dx_AO, Vx_AO);
+        for (size_t i = 0; i < Dx.size(); i++) {
+            if (Dx[i]->nirrep() != 1) {
+                ret[i]->apply_symmetry(Vx_AO[i], AO2USO_);
+            } else {
+                ret[i]->copy(Vx_AO[i]);
+            }
+        }
+        timer_off("RV: Form Vx");
+        return;
+    }
+#endif
+    throw_if_cuest_unsupported("The RKS XC response kernel (compute_Vx; used by TDDFT and CPHF response properties)");
 
     // => Initialize variables, esp. pointers and matrices <=
     // Thread info

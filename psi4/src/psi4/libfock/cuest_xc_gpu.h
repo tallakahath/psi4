@@ -40,6 +40,18 @@ cudaError_t cuest_xc_pack_potential_polarized(std::size_t npoints, std::size_t n
 cudaError_t cuest_xc_energy_density(std::size_t npoints, std::size_t nrho, double scale, const double* full_f,
                                     const double* rho, double* out);
 
+// full_* += scale * component, skipping points where the component is not finite. v2rs, v2ss
+// and vs are null for an LDA component.
+cudaError_t cuest_xc_accumulate_fxc(std::size_t npoints, double scale, const double* v2rr, const double* v2rs,
+                                    const double* v2ss, const double* vs, double* full_v2rr, double* full_v2rs,
+                                    double* full_v2ss, double* full_vs);
+
+// Singlet RKS response (Vx) potential on the grid; ncomponents is 1 (LDA) or 4 (GGA).
+cudaError_t cuest_xc_pack_response_rks(std::size_t npoints, std::size_t ncomponents, const double* weights,
+                                       const double* density, const double* response, const double* v2rr,
+                                       const double* v2rs, const double* v2ss, const double* vs, double rho_cutoff,
+                                       double* potential);
+
 // Doubles of device scratch cuest_xc_reduce_* needs; nvalues is 2 for RKS, 3 for UKS.
 std::size_t cuest_xc_reduce_scratch(std::size_t nvalues);
 

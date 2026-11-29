@@ -203,6 +203,8 @@ class SAP : public VBase {
 
 class RV : public VBase {
    protected:
+    /// Singlet Vx on the cuEST grid; Dx and ret are dense AO matrices.
+    void compute_Vx_cuest(const std::vector<SharedMatrix>& Dx, const std::vector<SharedMatrix>& ret);
    public:
     RV(std::shared_ptr<SuperFunctional> functional, std::shared_ptr<BasisSet> primary, Options& options);
     ~RV() override;

@@ -141,6 +141,52 @@ __global__ void energy_density_kernel(std::size_t npoints, std::size_t nrho, dou
     out[point] = scale * full_f[point] * total;
 }
 
+// All-or-nothing per point, as in accumulate_kernel; null fields are skipped.
+__global__ void accumulate_fxc_kernel(std::size_t npoints, double scale, const double* v2rr, const double* v2rs,
+                                      const double* v2ss, const double* vs, double* full_v2rr, double* full_v2rs,
+                                      double* full_v2ss, double* full_vs) {
+    const std::size_t point = blockIdx.x * blockDim.x + threadIdx.x;
+    if (point >= npoints) return;
+
+    bool finite = isfinite(v2rr[point]);
+    if (v2rs) finite = finite && isfinite(v2rs[point]) && isfinite(v2ss[point]) && isfinite(vs[point]);
+    if (!finite) return;
+
+    full_v2rr[point] += scale * v2rr[point];
+    if (v2rs) {
+        full_v2rs[point] += scale * v2rs[point];
+        full_v2ss[point] += scale * v2ss[point];
+        full_vs[point] += scale * vs[point];
+    }
+}
+
+// Singlet RKS response potential on the grid in cuEST's potential layout. density is cuEST's
+// one-spin ground state, response the density of the perturbation D_x; the kernel derivatives
+// are LibXC's unpolarized ones in the total density.
+__global__ void pack_response_rks_kernel(std::size_t npoints, std::size_t ncomponents, const double* weights,
+                                         const double* density, const double* response, const double* v2rr,
+                                         const double* v2rs, const double* v2ss, const double* vs,
+                                         double rho_cutoff, double* potential) {
+    const std::size_t point = blockIdx.x * blockDim.x + threadIdx.x;
+    if (point >= npoints) return;
+
+    const double* d = density + ncomponents * point;
+    const double* r = response + ncomponents * point;
+    double* out = potential + ncomponents * point;
+    for (std::size_t c = 0; c < ncomponents; ++c) out[c] = 0.0;
+    if (2.0 * d[0] < rho_cutoff) return;
+
+    const double w = weights[point];
+    if (ncomponents == 1) {
+        out[0] = w * v2rr[point] * r[0];
+        return;
+    }
+    const double gamma_k = 4.0 * (d[1] * r[1] + d[2] * r[2] + d[3] * r[3]);
+    out[0] = w * (v2rr[point] * r[0] + v2rs[point] * gamma_k);
+    const double v2 = v2rs[point] * r[0] + v2ss[point] * gamma_k;
+    for (int k = 1; k <= 3; ++k) out[k] = 2.0 * w * (vs[point] * r[k] + 2.0 * v2 * d[k]);
+}
+
 inline int blocks(std::size_t npoints) { return static_cast<int>((npoints + block_size - 1) / block_size); }
 
 // A fixed launch shape for the quadrature reduction: the partial count does not
@@ -251,6 +297,23 @@ cudaError_t cuest_xc_pack_potential_polarized(std::size_t npoints, std::size_t n
 cudaError_t cuest_xc_energy_density(std::size_t npoints, std::size_t nrho, double scale, const double* full_f,
                                     const double* rho, double* out) {
     energy_density_kernel<<<blocks(npoints), block_size>>>(npoints, nrho, scale, full_f, rho, out);
+    return cudaGetLastError();
+}
+
+cudaError_t cuest_xc_accumulate_fxc(std::size_t npoints, double scale, const double* v2rr, const double* v2rs,
+                                    const double* v2ss, const double* vs, double* full_v2rr, double* full_v2rs,
+                                    double* full_v2ss, double* full_vs) {
+    accumulate_fxc_kernel<<<blocks(npoints), block_size>>>(npoints, scale, v2rr, v2rs, v2ss, vs, full_v2rr,
+                                                           full_v2rs, full_v2ss, full_vs);
+    return cudaGetLastError();
+}
+
+cudaError_t cuest_xc_pack_response_rks(std::size_t npoints, std::size_t ncomponents, const double* weights,
+                                       const double* density, const double* response, const double* v2rr,
+                                       const double* v2rs, const double* v2ss, const double* vs, double rho_cutoff,
+                                       double* potential) {
+    pack_response_rks_kernel<<<blocks(npoints), block_size>>>(npoints, ncomponents, weights, density, response,
+                                                              v2rr, v2rs, v2ss, vs, rho_cutoff, potential);
     return cudaGetLastError();
 }
 
