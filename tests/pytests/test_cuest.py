@@ -890,7 +890,7 @@ __grid_base = {
     "e_convergence": 11,
     "d_convergence": 9,
     "maxiter": 200,
-    "cuest_mixed_precision": False,
+    "cuest_mixed_precision": "disabled",
 }
 
 
@@ -1062,7 +1062,7 @@ def test_cuest_zero_omega_ignores_nonzero_beta():
         "scf_type": "df",
         "puream": True,
         "use_cuest": True,
-        "cuest_mixed_precision": False,
+        "cuest_mixed_precision": "disabled",
         "save_jk": True,
     })
 
