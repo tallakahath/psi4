@@ -104,8 +104,12 @@ def _skip_without_cuda_libxc(e):
 
 @uusing("cuest")
 @uusing("cuda_cc8")
-@pytest.mark.parametrize("functional", ["b3lyp", "wb97x"])
-def test_cuest_tdscf_hybrid_matches_cpu(functional):
+@pytest.mark.parametrize("functional,atol", [
+    ("b3lyp", 1e-6),
+    # cuEST and psi4 fit the long-range exchange operator differently (see test_cuest_range_separated)
+    ("wb97x", 1e-4),
+])
+def test_cuest_tdscf_hybrid_matches_cpu(functional, atol):
     """Hybrid TDDFT needs DF exchange of nonsymmetric densities."""
     excitations = {}
     for use_cuest in (True, False):
@@ -115,7 +119,7 @@ def test_cuest_tdscf_hybrid_matches_cpu(functional):
         except RuntimeError as e:
             _skip_without_cuda_libxc(e)
         excitations[use_cuest] = np.array([r["EXCITATION ENERGY"] for r in res])
-    np.testing.assert_allclose(excitations[True], excitations[False], atol=1e-6)
+    np.testing.assert_allclose(excitations[True], excitations[False], atol=atol)
 
 
 @uusing("cuest")
