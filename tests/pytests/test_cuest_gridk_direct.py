@@ -50,9 +50,9 @@ def _gradient(method, geom, options):
 @pytest.mark.parametrize("reference,method,geom,atol_e,atol_g", [
     pytest.param("rhf", "hf", _WATER, 1.0e-8, 1.0e-7, id="rhf_hf"),
     pytest.param("uhf", "hf", _OH, 1.0e-8, 1.0e-7, id="uhf_hf"),
-    # DFT tolerances cover the GPU-vs-CPU XC quadrature, not J/K.
-    pytest.param("rks", "wb97x", _WATER, 1.0e-5, 1.0e-5, id="rks_wb97x"),
-    pytest.param("uks", "b3lyp", _OH, 1.0e-5, 1.0e-5, id="uks_b3lyp"),
+    # DFT tolerances cover the XC quadrature; the CPU XC gradient omits grid-weight derivatives.
+    pytest.param("rks", "wb97x", _WATER, 1.0e-5, 5.0e-5, id="rks_wb97x"),
+    pytest.param("uks", "b3lyp", _OH, 1.0e-5, 5.0e-5, id="uks_b3lyp"),
 ])
 def test_cuest_direct_matches_cpu_direct(reference, method, geom, atol_e, atol_g):
     """USE_CUEST with SCF_TYPE DIRECT builds exact four-center J/K and gradients on the GPU."""
