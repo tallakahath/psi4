@@ -134,6 +134,13 @@ class PSI_API MintsHelper {
     cuestOEIntPlan_t cuest_oeint_plan_;
     cuestWorkspace_t* cuest_oeint_plan_ws_ptr_;
 
+    // Built on first use, only for bases with ECPs
+    std::vector<cuestECPShell_t> cuest_ecp_shells_;
+    std::vector<cuestECPAtom_t> cuest_ecp_atoms_;
+    cuestECPIntPlan_t cuest_ecp_plan_;
+    cuestWorkspace_t* cuest_ecp_plan_ws_ptr_;
+    void cuest_ecp_initialize();
+
     void cuest_initialize();
     void cuest_finalize();
 
@@ -141,7 +148,25 @@ class PSI_API MintsHelper {
     void form_T_cuest(SharedMatrix hostT);
     void form_V_cuest(SharedMatrix hostV);
 
+    /// Whether the integral derivatives below should come from cuEST.
+    bool use_cuest_deriv() const;
+    SharedMatrix overlap_grad_cuest(SharedMatrix D);
+    SharedMatrix kinetic_grad_cuest(SharedMatrix D);
+    SharedMatrix potential_grad_cuest(SharedMatrix D);
+    /// AO integrals of x^px y^py z^pz about origin, in psi4's electron-charge sign convention.
+    SharedMatrix multipole_cuest(const uint32_t powers[3], const double origin[3], const std::string& name);
+    SharedMatrix nabla_cuest(int component, const std::string& name);
+    SharedMatrix angular_momentum_cuest(int component, const double origin[3], const std::string& name);
+    SharedMatrix multipole_grad_cuest(SharedMatrix D, int order, const std::vector<double>& origin);
+    SharedMatrix ecp_cuest();
+    SharedMatrix ecp_grad_cuest(SharedMatrix D);
+
    public:
+    /// Full 3N x 3N contraction of M with the second derivatives of S (pass the energy-weighted
+    /// density with its sign) or T, the one-electron skeleton blocks of the SCF Hessian. cuEST only.
+    SharedMatrix overlap_hessian_skeleton_cuest(SharedMatrix M);
+    SharedMatrix kinetic_hessian_skeleton_cuest(SharedMatrix M);
+
     cuestAOPairList_t cuest_pair_list() { return cuest_pair_list_; };
     cuestOEIntPlan_t cuest_oeint_plan() { return cuest_oeint_plan_; };
 #endif

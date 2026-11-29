@@ -1574,6 +1574,16 @@ void export_mints(py::module& m) {
         .def("overlap_grad", &MintsHelper::overlap_grad, "First nuclear derivative overlap integrals")
         .def("kinetic_grad", &MintsHelper::kinetic_grad, "First nuclear derivative kinetic integrals")
         .def("potential_grad", &MintsHelper::potential_grad, "First nuclear derivative potential integrals")
+#ifdef USING_ecpint
+        .def("effective_core_potential_grad", &MintsHelper::effective_core_potential_grad,
+             "First nuclear derivative effective core potential integrals")
+#endif
+#ifdef USING_cuEST
+        .def("overlap_hessian_skeleton_cuest", &MintsHelper::overlap_hessian_skeleton_cuest,
+             "cuEST: second nuclear derivative overlap integrals contracted with a matrix, 3N x 3N")
+        .def("kinetic_hessian_skeleton_cuest", &MintsHelper::kinetic_hessian_skeleton_cuest,
+             "cuEST: second nuclear derivative kinetic integrals contracted with a matrix, 3N x 3N")
+#endif
         .def("perturb_grad", perturb_grad_options(&MintsHelper::perturb_grad),
              "First nuclear derivative perturb integrals")
         .def("perturb_grad", perturb_grad_xyz(&MintsHelper::perturb_grad), "First nuclear derivative perturb integrals")

@@ -203,6 +203,15 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     /*- Final number of Ozaki moduli in emulated DF K computations when
     |globals__cuest_mixed_precision| is ``VARIABLE`` (requires CUDA and cuEST libraries). -*/
     options.add_int("CUEST_DFK_MODULI_FINAL", 12);
+    /*- Whether |globals__use_cuest| also runs the SCF and gradient dense linear algebra
+    (orthogonalization, Fock diagonalization, densities, DIIS error, Lagrangian) through
+    cuBLAS/cuSOLVER rather than host BLAS/LAPACK. -*/
+    options.add_bool("CUEST_DEVICE_LINALG", true);
+    /*- Radial quadrature points per ECP center for cuEST effective core potential integrals.
+    cuEST's own default of 80 leaves errors near 1e-5 Eh in the integrals. -*/
+    options.add_int("CUEST_ECP_RADIAL_POINTS", 200);
+    /*- Lebedev order (point count) per radial shell for cuEST effective core potential integrals. -*/
+    options.add_int("CUEST_ECP_SPHERICAL_POINTS", 590);
 
     // Note that case-insensitive options are only functional as
     //   globals, not as module-level, and should be defined sparingly

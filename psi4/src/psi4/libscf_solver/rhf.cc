@@ -64,6 +64,10 @@
 
 #include "rhf.h"
 
+#ifdef USING_cuEST
+#include "psi4/libfock/cuESTLinalg.h"
+#endif
+
 #ifdef USING_BrianQC
 
 #include <use_brian_wrapper.h>
@@ -125,6 +129,24 @@ void RHF::common_init() {
 
 void RHF::finalize() {
     // Form lagrangian
+#ifdef USING_cuEST
+    if (cuest_linalg::enabled(options_)) {
+        for (int h = 0; h < nirrep_; ++h) {
+            int nso = Ca_->rowdim(h);
+            int nmo = Ca_->coldim(h);
+            int na = nalphapi_[h];
+            if (nso == 0 || nmo == 0) continue;
+            auto Ceps = std::make_shared<Matrix>(nso, na);
+            for (int m = 0; m < nso; ++m)
+                for (int i = 0; i < na; ++i) Ceps->set(m, i, Ca_->get(h, m, i) * epsilon_a_->get(h, i));
+            cuest_linalg::DeviceBuffer d_C, d_Ceps, d_L(size_t(nso) * nso);
+            d_C.upload(*Ca_, h);
+            d_Ceps.upload(*Ceps);
+            cuest_linalg::dgemm('N', 'T', nso, nso, na, 1.0, d_Ceps.get(), na, d_C.get(), nmo, 0.0, d_L.get(), nso);
+            d_L.download(*Lagrangian_, h);
+        }
+    } else
+#endif
     for (int h = 0; h < nirrep_; ++h) {
         for (int m = 0; m < Lagrangian_->rowdim(h); ++m) {
             for (int n = 0; n < Lagrangian_->coldim(h); ++n) {
@@ -296,6 +318,15 @@ void RHF::form_D() {
         auto Ca = Ca_->pointer(h);
         auto D = Da_->pointer(h);
 
+#ifdef USING_cuEST
+        if (cuest_linalg::enabled(options_)) {
+            cuest_linalg::DeviceBuffer d_C, d_D(size_t(nso) * nso);
+            d_C.upload(*Ca_, h);
+            cuest_linalg::dgemm('N', 'T', nso, nso, na, 1.0, d_C.get(), nmo, d_C.get(), nmo, 0.0, d_D.get(), nso);
+            d_D.download(*Da_, h);
+            continue;
+        }
+#endif
         C_DGEMM('N', 'T', nso, nso, na, 1.0, Ca[0], nmo, Ca[0], nmo, 0.0, D[0], nso);
     }
 
