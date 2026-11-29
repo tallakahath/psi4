@@ -322,7 +322,10 @@ namespace {
 size_t fit_rows(size_t nmax, size_t budget, const std::function<size_t(size_t)>& bytes) {
     size_t n = nmax;
     while (n > 0 && bytes(n) > budget) n = (n == 1 ? 0 : n / 2);
-    if (n == 0) throw PSIEXCEPTION("cuEST DF-MP2: insufficient device memory for a single orbital block.");
+    if (n == 0)
+        throw PSIEXCEPTION("cuEST DF-MP2: insufficient device memory for a single orbital block (" +
+                           std::to_string(bytes(1) >> 20) + " MiB needed, " + std::to_string(budget >> 20) +
+                           " MiB available).");
     // grow back toward the largest fitting size
     for (size_t step = n / 2; step > 0; step /= 2)
         if (n + step <= nmax && bytes(n + step) <= budget) n += step;
@@ -349,11 +352,8 @@ size_t block_cap(Options& options, size_t n) {
 
 double pair_threshold(Options& options) { return std::max(options.get_double("INTS_TOLERANCE"), 1.0E-14); }
 
-void set_math_mode(Options& options) {
-    CHECK_CUEST(cuestSetMathMode(cuest_handle, options.get_str("CUEST_MIXED_PRECISION") == "DISABLED"
-                                                   ? CUEST_NATIVE_FP64_MATH_MODE
-                                                   : CUEST_DEFAULT_MATH_MODE));
-}
+// The MO transforms run in native FP64, independent of CUEST_MIXED_PRECISION.
+void set_native_fp64() { CHECK_CUEST(cuestSetMathMode(cuest_handle, CUEST_NATIVE_FP64_MATH_MODE)); }
 
 }  // namespace
 
@@ -373,7 +373,7 @@ void RDFMP2cuEST::print_header() {
 
 void RDFMP2cuEST::build_ri_plan() {
     phase_s_["ri_plan"] += timed([&] {
-        set_math_mode(options_);
+        set_native_fp64();
         ri_plan_ = std::make_unique<CuestDFPlan>(basisset_, ribasis_, 1.0, options_.get_str("CUEST_DF_INTEGRAL_DIRECT"),
                                                  pair_threshold(options_));
     });
@@ -411,6 +411,10 @@ void RDFMP2cuEST::occupied_pass(bool gradient) {
         if (gradient) scratch = std::max(scratch, plan.mo_deriv_scratch(n, v));
         return main_bytes(n) + sub_budget + scratch;
     };
+    outfile->Printf("\t cuEST DF-MP2 device memory: %zu MiB free; scratch per call (1 row): MO ints %zu MiB%s\n",
+                    free_device_bytes() >> 20, plan.mo_ints_scratch(1, gradient ? nmo : v) >> 20,
+                    gradient ? (", derivative " + std::to_string(plan.mo_deriv_scratch(1, v) >> 20) + " MiB").c_str()
+                             : "");
     const size_t nI = fit_rows(block_cap(options_, o), budget, total_bytes);
     const size_t bsub = sub_edge(nI, v, nsub_buf, sub_budget);
     const bool single = nI == o;
@@ -745,6 +749,7 @@ void RDFMP2cuEST::form_gradient() {
     gradients_["Exchange"] = std::make_shared<Matrix>("Exchange Gradient", natom, 3);
     gradients_["Coulomb"] = std::make_shared<Matrix>("Coulomb Gradient", natom, 3);
     phase_s_["grad_sep_K"] += timed([&] {
+        set_native_fp64();  // the CPHF JK object may have switched the handle to emulation
         CuestDFPlan plan(basisset_, jkfit, 1.0, options_.get_str("CUEST_DF_INTEGRAL_DIRECT"),
                          pair_threshold(options_));
         const size_t Q = plan.naux;

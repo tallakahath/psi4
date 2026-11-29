@@ -41,7 +41,7 @@ _geoms = {
 }
 
 
-def _run(name, basis, use_cuest, freeze_core):
+def _run(name, basis, use_cuest, freeze_core, block_limit=0):
     psi4.core.clean()
     psi4.core.clean_options()
     mol = psi4.geometry(_geoms[name] + "symmetry c1\nno_com\nno_reorient\n")
@@ -54,6 +54,7 @@ def _run(name, basis, use_cuest, freeze_core):
         "d_convergence": 1.0e-10,
         "use_cuest": use_cuest,
         "cuest_mixed_precision": "disabled",
+        "cuest_dfmp2_block_limit": block_limit,
     })
     energy = psi4.energy("mp2", molecule=mol)
     grad = psi4.gradient("mp2", molecule=mol)
@@ -62,15 +63,17 @@ def _run(name, basis, use_cuest, freeze_core):
 
 @uusing("cuest")
 @uusing("cuda_cc8")
-@pytest.mark.parametrize("name,basis,freeze_core", [
-    ("water", "aug-cc-pvdz", False),
-    ("water", "aug-cc-pvdz", True),
-    ("methylamine", "def2-svp", False),
-    ("benzene", "def2-tzvppd", False),
+@pytest.mark.parametrize("name,basis,freeze_core,block_limit", [
+    ("water", "aug-cc-pvdz", False, 0),
+    ("water", "aug-cc-pvdz", True, 0),
+    ("methylamine", "def2-svp", False, 0),
+    ("benzene", "def2-tzvppd", False, 0),
+    # small blocks reach the multi-block passes and the host-staged Gamma
+    ("benzene", "def2-tzvppd", False, 10),
 ])
-def test_cuest_dfmp2_matches_cpu(name, basis, freeze_core):
+def test_cuest_dfmp2_matches_cpu(name, basis, freeze_core, block_limit):
     e_cpu, eg_cpu, g_cpu = _run(name, basis, False, freeze_core)
-    e_gpu, eg_gpu, g_gpu = _run(name, basis, True, freeze_core)
+    e_gpu, eg_gpu, g_gpu = _run(name, basis, True, freeze_core, block_limit)
     assert abs(e_gpu - e_cpu) < 1.0e-8
     assert abs(eg_gpu - eg_cpu) < 1.0e-8
     assert np.max(np.abs(g_gpu - g_cpu)) < 1.0e-7
