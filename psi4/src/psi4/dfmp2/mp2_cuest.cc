@@ -152,7 +152,7 @@ class CuestWorkspace {
 class CuestDFPlan {
    public:
     CuestDFPlan(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> aux, double exchange_fraction,
-                const std::string& direct_mode, double pair_threshold)
+                const std::string& direct_mode, double pair_threshold, double fitting_condition)
         : nao(primary->nbf()), naux(aux->nbf()) {
         if (!aux->has_puream())
             throw PSIEXCEPTION("cuEST DF-MP2 requires a spherical-harmonic auxiliary basis; '" + aux->name() +
@@ -187,6 +187,14 @@ class CuestDFPlan {
                                              sizeof(double)));
         CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, params,
                                              CUEST_DFINTPLAN_PARAMETERS_LRC_EXCHANGE_OMEGA, &zero, sizeof(double)));
+        // psi4's DF fitting drops metric eigenvalues below DF_FITTING_CONDITION x the largest one.
+        auto algorithm = CUEST_DFINTPLAN_PARAMETERS_FITTING_ALGORITHM_MATRIXPOWER;
+        CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, params,
+                                             CUEST_DFINTPLAN_PARAMETERS_FITTING_ALGORITHM, &algorithm,
+                                             sizeof(algorithm)));
+        CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, params,
+                                             CUEST_DFINTPLAN_PARAMETERS_FITTING_CUTOFF, &fitting_condition,
+                                             sizeof(double)));
         if (direct_mode == "TRUE") {
             direct_ = true;
         } else if (direct_mode == "FALSE") {
@@ -375,7 +383,7 @@ void RDFMP2cuEST::build_ri_plan() {
     phase_s_["ri_plan"] += timed([&] {
         set_native_fp64();
         ri_plan_ = std::make_unique<CuestDFPlan>(basisset_, ribasis_, 1.0, options_.get_str("CUEST_DF_INTEGRAL_DIRECT"),
-                                                 pair_threshold(options_));
+                                                 pair_threshold(options_), options_.get_double("DF_FITTING_CONDITION"));
     });
     outfile->Printf("\t cuEST RI plan: NAUX = %zu, 3-index integrals %s\n\n", ri_plan_->naux,
                     ri_plan_->direct() ? "direct" : "stored");
@@ -750,8 +758,8 @@ void RDFMP2cuEST::form_gradient() {
     gradients_["Coulomb"] = std::make_shared<Matrix>("Coulomb Gradient", natom, 3);
     phase_s_["grad_sep_K"] += timed([&] {
         set_native_fp64();  // the CPHF JK object may have switched the handle to emulation
-        CuestDFPlan plan(basisset_, jkfit, 1.0, options_.get_str("CUEST_DF_INTEGRAL_DIRECT"),
-                         pair_threshold(options_));
+        CuestDFPlan plan(basisset_, jkfit, 1.0, options_.get_str("CUEST_DF_INTEGRAL_DIRECT"), pair_threshold(options_),
+                         options_.get_double("DF_FITTING_CONDITION"));
         const size_t Q = plan.naux;
         DeviceBuffer dCo = upload(transposed(*Cocc));
         DeviceBuffer dC = upload(transposed(*C));
@@ -771,7 +779,8 @@ void RDFMP2cuEST::form_gradient() {
         }
     });
     phase_s_["grad_sep_J"] += timed([&] {
-        CuestDFPlan plan(basisset_, jkfit, 0.0, "TRUE", pair_threshold(options_));
+        CuestDFPlan plan(basisset_, jkfit, 0.0, "TRUE", pair_threshold(options_),
+                         options_.get_double("DF_FITTING_CONDITION"));
         auto Dp = D->clone();
         Dp->add(PFAO);
         auto Dm = D->clone();
