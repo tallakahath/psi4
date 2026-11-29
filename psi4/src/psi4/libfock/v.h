@@ -97,6 +97,10 @@ class PSI_API VBase {
     cuestXCIntPlan_t cuest_vv10_xcint_plan_ = nullptr;
     /// VV10 Integral Plan Persistent Workspace
     cuestWorkspace_t *cuest_vv10_xcint_ws_ptr_ = nullptr;
+    /// cuEST's own functional, used only by CUEST_XC_REFERENCE to cross-check the semilocal XC
+    cuestXCIntPlan_t cuest_xc_reference_plan_ = nullptr;
+    cuestWorkspace_t *cuest_xc_reference_ws_ptr_ = nullptr;
+    void build_cuest_xc_reference_plan();
     /// Vector of GPU matrices of occupied orbitals
     double* d_Coccs_AO_ = nullptr;
     std::vector<uint64_t> d_Cocc_noccs_;
