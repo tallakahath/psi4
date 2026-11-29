@@ -575,6 +575,30 @@ funcs.append({
 })
 
 funcs.append({
+    "name": "wB97M-D4REV",
+    "xc_functionals": {
+        "HYB_MGGA_XC_WB97M_V": {}
+    },
+    "dispersion": {
+        "type": "d4bjeeqatm",
+        "nlc": False,
+        "params": {
+            's6': 1.000,
+            's8': 0.842,
+            'a1': 0.359,
+            'a2': 4.668,
+            's9': 1.000,
+        },
+    },
+    "description":
+    '    wB97M-V with revised D4(BJ-EEQ-ATM) instead of VV10 dispersion\n',
+    "citation":
+    '    M. Friede, S. Ehlert, S. Grimme, J.-M. Mewes, J. Chem. Theory Comput. 19, 8097, 2023\n' +
+    '    N. Mardirossian, M. Head-Gordon, J. Chem. Phys. 144, 214110, 2016\n',
+    "doi": "10.1021/acs.jctc.3c00717",
+})
+
+funcs.append({
     "name": "wB97X-D3BJ",
     "xc_functionals": {
         "HYB_GGA_XC_WB97X_V": {}
