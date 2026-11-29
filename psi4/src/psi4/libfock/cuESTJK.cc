@@ -251,6 +251,13 @@ void cuESTJK::print_header() const {
 }
 
 void cuESTJK::compute_JK() {
+    // cuestDFSymmetricExchangeCompute builds K from C_left alone.
+    if ((do_K_ || do_wK_) && !lr_symmetric_) {
+        throw PSIEXCEPTION(
+            "cuEST JK exchange of nonsymmetric densities (C_left != C_right, as in TDDFT and CPHF\n"
+            "  response with HF or hybrid functionals) has no cuEST implementation.\n"
+            "  Re-run this computation with USE_CUEST false.");
+    }
     using clock = std::chrono::high_resolution_clock;
     auto t_total_start = clock::now();
  
