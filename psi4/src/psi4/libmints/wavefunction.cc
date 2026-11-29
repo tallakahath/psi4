@@ -875,6 +875,20 @@ std::vector<std::vector<int>> Wavefunction::subset_occupation(const Dimension &n
     return positions;
 }
 
+namespace {
+// In C1 without Cartesian-to-spherical mixing AO2SO is the identity, and the AO
+// back-transforms below reduce to exact copies.
+bool is_identity(const SharedMatrix &U) {
+    if (U->nirrep() != 1 || U->rowdim() != U->coldim()) return false;
+    const int n = U->rowdim();
+    double **Up = U->pointer();
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < n; ++j)
+            if (Up[i][j] != (i == j ? 1.0 : 0.0)) return false;
+    return true;
+}
+}  // namespace
+
 SharedMatrix Wavefunction::C_subset_helper(SharedMatrix C, const Dimension &noccpi, SharedVector epsilon,
                                            const std::string &basis, const std::string &subset) const {
     std::vector<std::vector<int>> positions = subset_occupation(noccpi, subset);
@@ -903,6 +917,7 @@ SharedMatrix Wavefunction::C_subset_helper(SharedMatrix C, const Dimension &nocc
 
         std::sort(order.begin(), order.end(), std::less<std::tuple<double, int, int>>());
 
+        const bool identity = is_identity(AO2SO_);
         for (int index = 0; index < (int)order.size(); index++) {
             int i = std::get<1>(order[index]);
             int h = std::get<2>(order[index]);
@@ -912,6 +927,10 @@ SharedMatrix Wavefunction::C_subset_helper(SharedMatrix C, const Dimension &nocc
 
             if (!nso) continue;
 
+            if (identity) {
+                C_DCOPY(nao, &C3->pointer(h)[0][i], nmopi[h], &C2->pointer()[0][index], nmopi.sum());
+                continue;
+            }
             C_DGEMV('N', nao, nso, 1.0, AO2SO_->pointer(h)[0], nso, &C3->pointer(h)[0][i], nmopi[h], 0.0,
                     &C2->pointer()[0][index], nmopi.sum());
         }
@@ -974,6 +993,11 @@ SharedMatrix Wavefunction::matrix_subset_helper(SharedMatrix M, SharedMatrix C, 
         std::string m2_name = matrix_basename + " (AO basis)";
         auto M2 = std::make_shared<Matrix>(m2_name, basisset_->nbf(), basisset_->nbf());
         int symm = M->symmetry();
+        if (symm == 0 && is_identity(AO2SO_)) {
+            M2->copy(M);
+            M2->set_name(m2_name);
+            return M2;
+        }
         for (int h = 0; h < AO2SO_->nirrep(); ++h) {
             int nao = AO2SO_->rowspi()[0];
             int nsol = AO2SO_->colspi()[h];

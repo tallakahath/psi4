@@ -47,6 +47,7 @@
 #include "psi4/libqt/qt.h"
 #include "psi4/libmints/oeprop.h"
 #include "psi4/libmints/matrix.h"
+#include "psi4/libmints/mintshelper.h"
 #include "psi4/libmints/basisset.h"
 #include "psi4/libmints/onebody.h"
 #include "psi4/libmints/vector.h"
@@ -909,7 +910,12 @@ MultipolePropCalc::MultipoleOutputType MultipolePropCalc::compute_multipoles(int
     std::vector<SharedMatrix> mp_ints;
     MultipoleSymmetry mpsymm(order, mol, integral_, factory_);
 
-    if (origin_preserves_symmetry_) {
+    // In C1 the AO branch is exact and MintsHelper routes it through cuEST
+    bool cuest_ints = false;
+#ifdef USING_cuEST
+    cuest_ints = Process::environment.options.get_bool("USE_CUEST") && Da_so_->nirrep() == 1;
+#endif
+    if (origin_preserves_symmetry_ && !cuest_ints) {
         // We can use symmetry here
         std::shared_ptr<OneBodySOInt> sompOBI(integral_->so_multipoles(order));
         sompOBI->ob()->set_origin(origin_);
@@ -925,10 +931,15 @@ MultipolePropCalc::MultipoleOutputType MultipolePropCalc::compute_multipoles(int
         }
     } else {
         // No symmetry
-        mp_ints = mpsymm.create_matrices("", true);
-        std::shared_ptr<OneBodyAOInt> aompOBI(integral_->ao_multipoles(order));
-        aompOBI->set_origin(origin_);
-        aompOBI->compute(mp_ints);
+        if (cuest_ints) {
+            MintsHelper mints(basisset_);
+            mp_ints = mints.ao_multipoles(order, {origin_[0], origin_[1], origin_[2]});
+        } else {
+            mp_ints = mpsymm.create_matrices("", true);
+            std::shared_ptr<OneBodyAOInt> aompOBI(integral_->ao_multipoles(order));
+            aompOBI->set_origin(origin_);
+            aompOBI->compute(mp_ints);
+        }
 
         if (same_dens_) {
             Da = wfn_->matrix_subset_helper(Da_so_, Ca_so_, "AO", "D");

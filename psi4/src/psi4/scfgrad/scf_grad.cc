@@ -63,6 +63,7 @@
 #include "jk_grad.h"
 
 #ifdef USING_cuEST
+#include "psi4/libfock/cuESTLinalg.h"
 #include "psi4/libpsipcm/cuestpcm.h"
 #endif
 
@@ -219,20 +220,29 @@ SharedMatrix SCFDeriv::compute_gradient()
         // Energy weighted density matrix
         SharedMatrix W(Da->clone());
         W->set_name("W");
+        auto W_gemm = [&](const SharedMatrix& A, const SharedMatrix& B, double beta) {
+#ifdef USING_cuEST
+            if (cuest_linalg::enabled(options_)) {
+                cuest_linalg::gemm(false, true, 1.0, *A, *B, beta, *W);
+                return;
+            }
+#endif
+            W->gemm(false, true, 1.0, A, B, beta);
+        };
 
         // Alpha
         auto tmp = Ca_occ->clone();
         for (size_t i = 0; i < nalpha; i++){
             tmp->scale_column(0, i, eps_a_occ->get(i));
         }
-        W->gemm(false, true, 1.0, tmp, Ca_occ, 0.0);
+        W_gemm(tmp, Ca_occ, 0.0);
 
         // Beta
         tmp->copy(Cb_occ);
         for (size_t i = 0; i < nbeta; i++){
             tmp->scale_column(0, i, eps_b_occ->get(i));
         }
-        W->gemm(false, true, 1.0, tmp, Cb_occ, 1.0);
+        W_gemm(tmp, Cb_occ, 1.0);
 
         gradients_["Overlap"] = mints->overlap_grad(W);
         gradients_["Overlap"]->scale(-1.0);
@@ -855,7 +865,17 @@ SharedMatrix SCFDeriv::compute_hessian()
 
     // => Kinetic Hessian <= //
     timer_on("Hess: T");
-    {
+    bool cuest_1e_hessian = false;
+#ifdef USING_cuEST
+    std::shared_ptr<MintsHelper> cuest_mints;
+    if (options_.get_bool("USE_CUEST")) {
+        cuest_1e_hessian = true;
+        cuest_mints = std::make_shared<MintsHelper>(basisset_, options_);
+        hessians_["Kinetic"] = cuest_mints->kinetic_hessian_skeleton_cuest(Dt);
+        timer_off("Hess: T");
+    }
+#endif
+    if (!cuest_1e_hessian) {
         double** Dp = Dt->pointer();
 
         hessians_["Kinetic"] = SharedMatrix(hessians_["Nuclear"]->clone());
@@ -924,7 +944,21 @@ SharedMatrix SCFDeriv::compute_hessian()
 
     // => Overlap Hessian <= //
     timer_on("Hess: S");
-    {
+#ifdef USING_cuEST
+    if (cuest_1e_hessian) {
+        // -W, as the host branch builds it
+        SharedMatrix W(Da->clone());
+        auto tmp = Ca->clone();
+        for (int i = 0; i < nalpha; i++) tmp->scale_column(0, i, eps_a->get(i));
+        cuest_linalg::gemm(false, true, -1.0, *tmp, *Ca, 0.0, *W);
+        tmp = Cb->clone();
+        for (int i = 0; i < nbeta; i++) tmp->scale_column(0, i, eps_b->get(i));
+        cuest_linalg::gemm(false, true, -1.0, *tmp, *Cb, 1.0, *W);
+        hessians_["Overlap"] = cuest_mints->overlap_hessian_skeleton_cuest(W);
+        timer_off("Hess: S");
+    }
+#endif
+    if (!cuest_1e_hessian) {
         // Energy weighted density matrix
         SharedMatrix W(Da->clone());
         W->set_name("W");

@@ -2,6 +2,7 @@ list(APPEND sources
   CDJK.cc
   CompositeJK.cc
   cuESTJK.cc
+  cuESTLinalg.cc
   COSK.cc
   DirectDFJ.cc
   DirectJK.cc
