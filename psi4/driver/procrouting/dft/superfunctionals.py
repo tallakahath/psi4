@@ -129,9 +129,11 @@ def build_superfunctional(name, restricted, npoints=None, deriv=1):
     if (core.has_option_changed("SCF", "NL_DISPERSION_PARAMETERS") and core.has_option_changed("SCF", "DFT_VV10_B")):
         raise ValidationError("SCF: Decide between NL_DISPERSION_PARAMETERS and DFT_VV10_B !!")
 
-    # Check SCF_TYPE
-    if sup[0].is_x_lrc() and (core.get_global_option("SCF_TYPE")
-                              not in ["DISK_DF", "MEM_DF", "DIRECT", "DF", "OUT_OF_CORE", "PK"]):
+    # Check SCF_TYPE; cuEST Grid-K exchange carries the long-range term
+    lrc_scf_types = ["DISK_DF", "MEM_DF", "DIRECT", "DF", "OUT_OF_CORE", "PK"]
+    if core.get_option("SCF", "USE_CUEST"):
+        lrc_scf_types.append("DFDIRJ+COSX")
+    if sup[0].is_x_lrc() and (core.get_global_option("SCF_TYPE") not in lrc_scf_types):
         raise ValidationError(
             "SCF: SCF_TYPE (%s) not supported for range-separated functionals, plese use SCF_TYPE = 'DF' to automatically select the correct JK build."
             % core.get_global_option("SCF_TYPE"))

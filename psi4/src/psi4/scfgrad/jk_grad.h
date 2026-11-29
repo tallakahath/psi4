@@ -279,6 +279,9 @@ protected:
     double x_alpha_;
     double x_beta_;
 
+    void compute_cuest_gradient();
+    void compute_df_gradient();
+
 public:
     cuESTJKGrad(int deriv, std::shared_ptr<JK> jk);
     ~cuESTJKGrad() override;

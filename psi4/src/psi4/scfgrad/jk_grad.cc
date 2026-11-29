@@ -68,8 +68,11 @@ extern brianInt brianRestrictionType;
 
 #ifdef USING_cuEST
 #include "psi4/libfock/cuESTJK.h"
+#include "psi4/libfock/cuESTDirectJK.h"
+#include "psi4/libfock/cuESTGridKJK.h"
 #include "psi4/libfock/cuESTCommon.h"
 
+#include <chrono>
 #include <memory>
 
 #include <cublas_v2.h>
@@ -3167,7 +3170,47 @@ void cuESTJKGrad::print_header() const {
     }
 }
 void cuESTJKGrad::compute_gradient() {
+    auto t0 = std::chrono::high_resolution_clock::now();
+    compute_cuest_gradient();
+    if (Process::environment.options.get_int("BENCH")) {
+        outfile->Printf("    cuESTJKGrad compute_gradient (%s): %8.2fms\n", jk_->name().c_str(),
+                        std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count());
+    }
+}
+void cuESTJKGrad::compute_cuest_gradient() {
     if (!do_J_ && !do_K_ && !do_wK_) return;
+
+    if (!(Ca_ && Cb_ && Da_ && Db_ && Dt_)) throw PSIEXCEPTION("Occupation/Density not set");
+
+    // Exchange energy -0.5 alpha (Da.K[Da] + Db.K[Db]); alpha is folded into the cuEST plans.
+    const bool restricted = (Ca_ == Cb_);
+    const std::vector<SharedMatrix> D_spin = restricted ? std::vector<SharedMatrix>{Da_}
+                                                        : std::vector<SharedMatrix>{Da_, Db_};
+    const std::vector<double> K_scale(D_spin.size(), (restricted ? 1.0 : 0.5) * x_alpha_);
+
+    if (auto direct = std::dynamic_pointer_cast<cuESTDirectJK>(jk_)) {
+        int natom = primary_->molecule()->natom();
+        gradients_.clear();
+        gradients_["Coulomb"] = direct->coulomb_gradient({Dt_}, {0.5});
+        if (do_K_ || do_wK_) gradients_["Coulomb"]->add(direct->exchange_gradient(D_spin, K_scale));
+        if (do_K_) gradients_["Exchange"] = std::make_shared<Matrix>("Exchange Gradient", natom, 3);
+        if (do_wK_) gradients_["Exchange,LR"] = std::make_shared<Matrix>("Exchange,LR Gradient", natom, 3);
+        return;
+    }
+
+    if (auto gridk = std::dynamic_pointer_cast<cuESTGridKJK>(jk_)) {
+        // DF Coulomb from the parent plan, exchange from the grid.
+        const double x_alpha = x_alpha_;
+        x_alpha_ = 0.0;
+        compute_df_gradient();
+        x_alpha_ = x_alpha;
+        if (do_K_ || do_wK_) gradients_["Coulomb"]->add(gridk->exchange_gradient(D_spin, K_scale));
+        return;
+    }
+
+    compute_df_gradient();
+}
+void cuESTJKGrad::compute_df_gradient() {
 
     if (!(Ca_ && Cb_ && Da_ && Db_ && Dt_)) throw PSIEXCEPTION("Occupation/Density not set");
 
