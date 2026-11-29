@@ -34,7 +34,13 @@ _cases = [
     pytest.param("0 1", "b3lyp", {}, id="rks_b3lyp"),
     pytest.param("0 1", "b97m-v", {}, id="rks_b97m-v"),
     # cuESTJK needs a spherical auxiliary basis, which psi4 does not pair with a Cartesian one
-    pytest.param("0 1", "b3lyp", {"basis": "6-31g*", "scf_type": "direct", "df_scf_guess": False}, id="rks_b3lyp_cartesian"),
+    pytest.param("0 1",
+                 "b3lyp", {
+                     "basis": "6-31g*",
+                     "scf_type": "direct",
+                     "df_scf_guess": False
+                 },
+                 id="rks_b3lyp_cartesian"),
     pytest.param("1 2", "b3lyp", {"reference": "uks"}, id="uks_b3lyp"),
 ]
 
