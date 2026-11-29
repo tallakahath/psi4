@@ -695,13 +695,7 @@ symmetry c1
 ''')
 
 try:
-    if route == 'tdscf':
-        _, wfn = psi4.energy('b3lyp', molecule=mol, return_wfn=True)
-        psi4.set_options({'tdscf_states': 2})
-        psi4.tdscf(wfn, states=2)
-    elif route == 'polarizability':
-        psi4.properties('b3lyp', properties=['DIPOLE_POLARIZABILITIES'], molecule=mol)
-    elif route == 'sap_guess':
+    if route == 'sap_guess':
         psi4.set_options({'guess': 'sap'})
         psi4.energy('b3lyp', molecule=mol)
     elif route == 'grac':
@@ -719,10 +713,6 @@ else:
 @uusing("cuest")
 @uusing("cuda_cc8")
 @pytest.mark.parametrize("route,expected", [
-    # Hybrid TDDFT and CPHF need RV::compute_Vx (cuEST only with CUDA LibXC) and exchange of
-    # nonsymmetric densities; whichever is missing raises first.
-    pytest.param('tdscf', 'XC response kernel|nonsymmetric densities', id='tdscf'),
-    pytest.param('polarizability', 'XC response kernel|nonsymmetric densities', id='polarizability'),
     pytest.param('sap_guess', 'SAP guess', id='sap_guess'),
     pytest.param('grac', 'GRAC asymptotic correction', id='grac'),
 ])
@@ -753,7 +743,7 @@ def test_cuest_unsupported_route(route, expected, tmp_path):
 
     # And the error must be the informative cuEST guard, naming the operation.
     assert 'has no cuEST implementation' in proc.stdout, f"unexpected error:\n{proc.stdout}"
-    assert any(e in proc.stdout for e in expected.split('|')), (
+    assert expected in proc.stdout, (
         f"cuEST '{route}' raised, but not from the expected guard "
         f"(wanted {expected!r}).\nstdout:\n{proc.stdout}"
     )

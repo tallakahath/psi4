@@ -94,3 +94,39 @@ def test_cuest_tdscf_pure_functional_matches_cpu():
             raise
         excitations[use_cuest] = np.array([r["EXCITATION ENERGY"] for r in res])
     np.testing.assert_allclose(excitations[True], excitations[False], atol=1e-6)
+
+
+def _skip_without_cuda_libxc(e):
+    if "has no cuEST implementation" in str(e):
+        pytest.skip("cuEST Vx needs a CUDA-enabled LibXC")
+    raise e
+
+
+@uusing("cuest")
+@uusing("cuda_cc8")
+@pytest.mark.parametrize("functional", ["b3lyp", "wb97x"])
+def test_cuest_tdscf_hybrid_matches_cpu(functional):
+    """Hybrid TDDFT needs DF exchange of nonsymmetric densities."""
+    excitations = {}
+    for use_cuest in (True, False):
+        _, wfn = psi4.energy(functional, molecule=_setup(use_cuest=use_cuest, save_jk=True), return_wfn=True)
+        try:
+            res = tdscf_excitations(wfn, states=4, triplets="none")
+        except RuntimeError as e:
+            _skip_without_cuda_libxc(e)
+        excitations[use_cuest] = np.array([r["EXCITATION ENERGY"] for r in res])
+    np.testing.assert_allclose(excitations[True], excitations[False], atol=1e-6)
+
+
+@uusing("cuest")
+@uusing("cuda_cc8")
+def test_cuest_polarizability_hybrid_matches_cpu():
+    alpha = {}
+    for use_cuest in (True, False):
+        mol = _setup(use_cuest=use_cuest, save_jk=True)
+        try:
+            psi4.properties("b3lyp", properties=["DIPOLE_POLARIZABILITIES"], molecule=mol)
+        except RuntimeError as e:
+            _skip_without_cuda_libxc(e)
+        alpha[use_cuest] = np.array([psi4.variable(f"DIPOLE POLARIZABILITY {c}") for c in ("XX", "YY", "ZZ")])
+    np.testing.assert_allclose(alpha[True], alpha[False], atol=1e-6)
