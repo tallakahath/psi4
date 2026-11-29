@@ -58,6 +58,12 @@ class PSI_API cuESTJK : public JK {
 
     bool initialized_;
 
+    /// The DF plan stores no 3-index tensor (CUEST_DFINTPLAN_PARAMETERS_THREE_INDEX_INTEGRAL_DIRECT).
+    bool integral_direct_ = false;
+    /// Exchange fractions the DF plan was built with; both zero for a J-only plan.
+    double plan_exchange_fraction_ = 0.0;
+    double plan_lrc_exchange_fraction_ = 0.0;
+
     cuestAOBasis_t cuest_primary_basis_;
     cuestAOBasis_t cuest_auxiliary_basis_;
     cuestAOPairList_t cuest_pair_list_;
@@ -83,6 +89,11 @@ class PSI_API cuESTJK : public JK {
     void free_workspace(cuestWorkspace_t& ws);
     void destroy_cuest_objects();
 
+    /// Whether K comes from the DF plan. Subclasses that build K elsewhere get a J-only plan.
+    virtual bool exchange_from_df_plan() const { return true; }
+    /// Resolves CUEST_DF_INTEGRAL_DIRECT for a plan with the given exchange fractions.
+    bool choose_integral_direct(cuestDFIntPlanParameters_t dfint_params, bool needs_df_exchange);
+
    public:
     cuESTJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> auxiliary, Options& options);
     ~cuESTJK() override;
@@ -100,6 +111,9 @@ class PSI_API cuESTJK : public JK {
     bool exchange_is_prescaled() const override { return true; }
 
     cuestDFIntPlan_t cuest_df_plan() { return cuest_df_plan_; }
+    bool df_integral_direct() const { return integral_direct_; }
+    /// Whether the DF plan carries exact exchange, so its derivative needs coefficient matrices.
+    bool df_plan_has_exchange() const { return plan_exchange_fraction_ != 0.0 || plan_lrc_exchange_fraction_ != 0.0; }
 };
 
 #endif // USING_cuEST

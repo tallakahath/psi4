@@ -66,6 +66,7 @@ class PSI_API cuESTGridKJK : public cuESTJK {
     cuestWorkspaceDescriptor_t variable_buffer_;
 
     std::string name() override { return "cuESTGridKJK"; }
+    bool exchange_from_df_plan() const override { return false; }
     void preiterations() override;
     void compute_JK() override;
     void postiterations() override;

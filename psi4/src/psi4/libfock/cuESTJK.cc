@@ -129,9 +129,12 @@ void cuESTJK::preiterations()
     // Guard degenerate combinations (omega == 0 with nonzero beta, or beta == 0 with nonzero
     // omega): passing a nonzero LRC parameter into cuEST activates its LRC DF path even though
     // beta * erf(omega r) / r == 0, introducing non-deterministic Coulomb noise on non-LRC plans.
-    double exchange_fraction = omega_alpha_;
-    double lrc_exchange_fraction = (omega_ == 0.0) ? 0.0 : omega_beta_;
+    const bool df_exchange = exchange_from_df_plan();
+    double exchange_fraction = df_exchange ? omega_alpha_ : 0.0;
+    double lrc_exchange_fraction = (!df_exchange || omega_ == 0.0) ? 0.0 : omega_beta_;
     double lr_exchange_omega = (lrc_exchange_fraction == 0.0 && std::isfinite(omega_)) ? 0.0 : omega_;
+    plan_exchange_fraction_ = exchange_fraction;
+    plan_lrc_exchange_fraction_ = lrc_exchange_fraction;
 
     //Set omega params if applicable 
     CHECK_CUEST(cuestParametersConfigure(
@@ -154,6 +157,12 @@ void cuESTJK::preiterations()
         CUEST_DFINTPLAN_PARAMETERS_LRC_EXCHANGE_OMEGA,
         &lr_exchange_omega,
         sizeof(double)));
+
+    integral_direct_ = choose_integral_direct(dfint_params, df_exchange && (do_K_ || do_wK_));
+    int32_t integral_direct = integral_direct_ ? 1 : 0;
+    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params,
+                                         CUEST_DFINTPLAN_PARAMETERS_THREE_INDEX_INTEGRAL_DIRECT, &integral_direct,
+                                         sizeof(int32_t)));
 
     CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(cuest_handle,
         cuest_primary_basis_, cuest_auxiliary_basis_, cuest_pair_list_,
@@ -189,6 +198,27 @@ void cuESTJK::preiterations()
     }
 
     initialized_ = true;
+}
+
+bool cuESTJK::choose_integral_direct(cuestDFIntPlanParameters_t dfint_params, bool needs_df_exchange) {
+    const std::string mode = options_.get_str("CUEST_DF_INTEGRAL_DIRECT");
+    if (mode == "FALSE" || needs_df_exchange) {
+        if (mode == "TRUE") {
+            throw PSIEXCEPTION(
+                "CUEST_DF_INTEGRAL_DIRECT TRUE gives a DF plan without the 3-index tensor, which psi4's cuEST DF exchange\n"
+                "  needs. Use it with pure functionals or SCF_TYPE DFDIRJ+COSX, or set it to AUTO or FALSE.");
+        }
+        return false;
+    }
+    if (mode == "TRUE" || !exchange_from_df_plan()) return true;
+
+    // AUTO on a J-only route that would store the tensor: go direct only when the tensor cannot fit.
+    cuestWorkspaceDescriptor_t persistent{}, temporary{};
+    CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(cuest_handle, cuest_primary_basis_, cuest_auxiliary_basis_,
+                                                   cuest_pair_list_, dfint_params, &persistent, &temporary, nullptr));
+    size_t free_bytes = 0, total_bytes = 0;
+    cudaMemGetInfo(&free_bytes, &total_bytes);
+    return persistent.deviceBufferSizeInBytes + temporary.deviceBufferSizeInBytes > 0.6 * free_bytes;
 }
 
 void cuESTJK::destroy_cuest_objects() {
@@ -231,6 +261,7 @@ void cuESTJK::print_header() const {
         if (do_wK_) 
         outfile->Printf("    Omega:                 %11.3E\n", omega_);
         outfile->Printf("    Pseudoinverse cutoff:  %11.1E\n", condition_);
+        if (initialized_) outfile->Printf("    3-index integrals:     %11s\n", (integral_direct_ ? "Direct" : "Stored"));
         outfile->Printf("    Threshold PQ:          %11.1E\n", pq_threshold_);
         const std::string mixed_precision = options_.get_str("CUEST_MIXED_PRECISION");
         outfile->Printf("    Mixed precision:       %11s\n", mixed_precision.c_str());

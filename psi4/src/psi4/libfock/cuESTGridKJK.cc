@@ -325,6 +325,7 @@ void cuESTGridKJK::print_header() const {
         outfile->Printf("    wK tasked:             %11s\n", (do_wK_ ? "Yes" : "No"));
         if (do_wK_) outfile->Printf("    Omega:                 %11.3E\n", omega_);
         outfile->Printf("    J pseudoinverse cutoff:%11.1E\n", condition_);
+        outfile->Printf("    J 3-index integrals:   %11s\n", (integral_direct_ ? "Direct" : "Stored"));
         outfile->Printf("    Initial grid (rad x sph): %8s\n", grid_key("Initial").c_str());
         outfile->Printf("    Final grid (rad x sph):   %8s\n", grid_key("Final").c_str());
         outfile->Printf("    Pruning scheme:        %11s\n", options_.get_str("COSX_PRUNING_SCHEME").c_str());
