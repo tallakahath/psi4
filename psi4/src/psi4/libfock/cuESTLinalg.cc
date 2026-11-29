@@ -30,6 +30,7 @@
 
 #include "cuESTLinalg.h"
 
+#include <algorithm>
 #include <string>
 #include <utility>
 
@@ -133,6 +134,9 @@ void dgemm(char transa, char transb, int m, int n, int k, double alpha, const do
            int ldb, double beta, double* C, int ldc) {
     if (m == 0 || n == 0) return;
     cuest_common::ensure_cuest_initialized();
+    // cuBLAS rejects a zero leading dimension even when k == 0 leaves the operand unread.
+    lda = std::max(lda, 1);
+    ldb = std::max(ldb, 1);
     // Row-major C = op(A) op(B) is column-major C^T = op(B)^T op(A)^T.
     check_cublas(cublasDgemm(cublas_handle, op(transb), op(transa), n, m, k, &alpha, B, ldb, A, lda, &beta, C, ldc),
                  "cublasDgemm");
