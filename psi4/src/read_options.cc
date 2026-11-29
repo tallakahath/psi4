@@ -213,10 +213,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     /*- Lebedev order (point count) per radial shell for cuEST effective core potential integrals. -*/
     options.add_int("CUEST_ECP_SPHERICAL_POINTS", 590);
     /*- Whether the cuEST DF plan skips the stored 3-index tensor and recomputes 3-center
-    integrals in each J build. Only J and its gradient support it, so it applies to pure
-    functionals and to |scf__scf_type| DFDIRJ+COSX (where K comes from Grid-K). AUTO goes
-    direct on DFDIRJ+COSX and, for pure functionals, when the tensor would not fit in device
-    memory. -*/
+    integrals in each J/K build. Direct DF exchange is built from MO-transformed 3-index factors;
+    SCF gradients with exact exchange still need the stored tensor. AUTO goes direct on
+    DFDIRJ+COSX and otherwise when the tensor would not fit in device memory. -*/
     options.add_str("CUEST_DF_INTEGRAL_DIRECT", "AUTO", "AUTO TRUE FALSE");
     /*- Basis function value threshold on the cuEST Grid-K exchange grid, used with
     |globals__use_cuest| and |scf__scf_type| ``DFDIRJ+COSX``. Grid size, pruning and fitting
@@ -2700,6 +2699,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_bool("OPDM_RELAX", true);
         /*- Do compute one-particle density matrix? -*/
         options.add_bool("ONEPDM", false);
+        /*- Whether |globals__use_cuest| runs RHF DF-MP2 energies and gradients on the GPU. Other
+        references raise an error while it is set. -*/
+        options.add_bool("CUEST_DFMP2", true);
     }
     if (name == "DFEP2" || options.read_globals()) {
         /*- MODULEDESCRIPTION Performs density-fitted EP2 computations for RHF reference wavefunctions. -*/

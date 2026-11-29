@@ -3241,6 +3241,9 @@ void cuESTJKGrad::compute_df_gradient() {
     bool restricted = (Ca_ == Cb_);
     // A J-only plan (integral-direct or Grid-K) rejects a nonzero exchange scale.
     const double k_scale = std::dynamic_pointer_cast<cuESTJK>(jk_)->df_plan_has_exchange() ? x_alpha_ : 0.0;
+    if (k_scale != 0.0 && std::dynamic_pointer_cast<cuESTJK>(jk_)->df_integral_direct())
+        throw PSIEXCEPTION("cuEST SCF gradients with exact exchange need the stored DF tensor; the SCF ran "
+                           "integral-direct. Set CUEST_DF_INTEGRAL_DIRECT FALSE if it fits in device memory.");
 
     double* d_grad = nullptr;
     cudaMalloc(reinterpret_cast<void**>(&d_grad), sizeof(double) * 3 * natom);

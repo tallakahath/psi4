@@ -17,6 +17,11 @@ if(Libxc_ENABLE_CUDA)
   target_compile_definitions(psi4_required_deps INTERFACE USING_Libxc_CUDA)
 endif()
 
+# cuEST builds compile their own CUDA kernels (dfmp2) even without a CUDA LibXC.
+if(TARGET cuEST::cuEST)
+  enable_language(CUDA)
+endif()
+
 set (CMAKE_OPTIMIZE_DEPENDENCIES ON)
 
 # Create interface library for common optional dependencies to avoid repeating if(TARGET...) blocks

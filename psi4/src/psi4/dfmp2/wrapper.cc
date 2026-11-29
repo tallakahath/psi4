@@ -45,6 +45,7 @@
 #include "psi4/psi4-dec.h"
 
 #include "mp2.h"
+#include "mp2_cuest.h"
 
 namespace psi {
 namespace dfmp2 {
@@ -53,7 +54,17 @@ SharedWavefunction dfmp2(SharedWavefunction ref_wfn, Options& options) {
     auto psio = std::make_shared<PSIO>();
 
     std::shared_ptr<Wavefunction> dfmp2;
-    if (options.get_str("REFERENCE") == "RHF" || options.get_str("REFERENCE") == "RKS") {
+    const bool gpu = options.get_bool("USE_CUEST") && options.get_bool("CUEST_DFMP2");
+    if (gpu && options.get_str("REFERENCE") != "RHF" && options.get_str("REFERENCE") != "RKS") {
+        throw PSIEXCEPTION("DFMP2: the cuEST GPU path supports RHF/RKS references only; set CUEST_DFMP2 false.");
+    }
+    if (gpu) {
+#ifdef USING_cuEST
+        dfmp2 = std::make_shared<RDFMP2cuEST>(ref_wfn, options, psio);
+#else
+        throw PSIEXCEPTION("DFMP2: CUEST_DFMP2 needs a Psi4 build with cuEST; set USE_CUEST or CUEST_DFMP2 false.");
+#endif
+    } else if (options.get_str("REFERENCE") == "RHF" || options.get_str("REFERENCE") == "RKS") {
         dfmp2 = std::make_shared<RDFMP2>(ref_wfn, options, psio);
     } else if (options.get_str("REFERENCE") == "UHF" || options.get_str("REFERENCE") == "UKS") {
         dfmp2 = std::make_shared<UDFMP2>(ref_wfn, options, psio);
