@@ -50,6 +50,11 @@ class DFTGrid;
 class PointFunctions;
 class SuperFunctional;
 class BlockOPoints;
+#ifdef USING_cuEST
+namespace cuest_frame {
+class Frame;
+}
+#endif
 
 // => BASE CLASS <= //
 
@@ -104,6 +109,9 @@ class PSI_API VBase {
     /// Vector of GPU matrices of occupied orbitals
     double* d_Coccs_AO_ = nullptr;
     std::vector<uint64_t> d_Cocc_noccs_;
+    /// Grid frame of the cuEST quadrature; built on first use.
+    std::shared_ptr<cuest_frame::Frame> cuest_frame_;
+    const cuest_frame::Frame& cuest_frame();
 #endif
     /// Quadrature values obtained during integration
     std::map<std::string, double> quad_values_;

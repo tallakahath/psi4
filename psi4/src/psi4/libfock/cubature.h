@@ -68,6 +68,9 @@ struct MassPoint {
     double x, y, z, w;
 };
 
+/// The rotation Q that MolecularGrid applies to every atomic Lebedev grid (point = R_A + Q l).
+PSI_API std::shared_ptr<Matrix> grid_standard_orientation(std::shared_ptr<Molecule> mol);
+
 class MolecularGrid {
    protected:
     int debug_;

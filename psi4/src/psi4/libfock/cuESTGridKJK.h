@@ -41,6 +41,9 @@ namespace psi {
 
 class DFTGrid;
 class Matrix;
+namespace cuest_frame {
+class Frame;
+}
 
 /**
  * SCF_TYPE DFDIRJ+COSX under USE_CUEST: J from the cuEST DF plan of cuESTJK,
@@ -57,6 +60,11 @@ class PSI_API cuESTGridKJK : public cuESTJK {
 
     cuestOEIntPlan_t oe_plan_;
     cuestWorkspace_t* oe_plan_ws_;
+
+    // Grid-K evaluates AOs on the grid, so its OE plan lives in the grid frame (cuESTFrame.h).
+    std::shared_ptr<cuest_frame::Frame> frame_;
+    cuestAOPairList_t frame_pair_list_ = nullptr;
+    cuestWorkspace_t* frame_pair_list_ws_ = nullptr;
 
     // Keyed by grid size, so equal Initial and Final grids share one plan.
     std::map<std::string, std::shared_ptr<DFTGrid>> grids_;

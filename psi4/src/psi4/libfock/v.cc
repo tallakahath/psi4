@@ -68,6 +68,7 @@
 #include <xc.h>
 #include <cublas_v2.h>
 #include "psi4/libfock/cuESTCommon.h"
+#include "psi4/libfock/cuESTFrame.h"
 #ifdef USING_Libxc_CUDA
 #include "psi4/libfock/cuest_xc_gpu.h"
 #endif
@@ -632,6 +633,12 @@ std::shared_ptr<VBase> VBase::build_V(std::shared_ptr<BasisSet> primary, std::sh
 
     return v;
 }
+#ifdef USING_cuEST
+const cuest_frame::Frame& VBase::cuest_frame() {
+    if (!cuest_frame_) cuest_frame_ = std::make_shared<cuest_frame::Frame>(primary_);
+    return *cuest_frame_;
+}
+#endif
 void VBase::set_Cocc(std::vector<SharedMatrix> Coccs) {
 #ifdef USING_cuEST
     if (options_.get_bool("USE_CUEST")) {
@@ -664,6 +671,7 @@ void VBase::set_Cocc(std::vector<SharedMatrix> Coccs) {
             if (err != cudaSuccess) {
                 throw PSIEXCEPTION("cudaMemcpy failed in VBase::set_Cocc");
             }
+            cuest_frame().coefficients_to_frame(d_Coccs_AO_ + d_Cocc_offset, Cocc->colspi()[0]);
             d_Cocc_offset += Cocc->size();
         }
     }
@@ -2378,6 +2386,7 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
         // On the device path this buffer belongs to the persistent workspace.
         if (!device_xc) cudaFree(d_Vxc_grid);
         auto V_AO = std::make_shared<Matrix>("V AO Temp", nbf_, nbf_);
+        cuest_frame().potential_from_frame(d_Vxc);
         err = cudaMemcpy(V_AO->get_pointer(0), d_Vxc, nbf2 * sizeof(double), cudaMemcpyDeviceToHost);
         if (err != cudaSuccess) {
             cudaFree(d_Vxc);
@@ -2403,6 +2412,7 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
             cuest_common::freeWorkspace(temporary_workspace);
             CHECK_CUEST(cuestParametersDestroy(CUEST_XCPOTENTIALRKSCOMPUTE_PARAMETERS, reference_parameters));
             auto V_reference = std::make_shared<Matrix>("V reference", nbf_, nbf_);
+            cuest_frame().potential_from_frame(d_Vxc);
             err = cudaMemcpy(V_reference->get_pointer(0), d_Vxc, nbf2 * sizeof(double), cudaMemcpyDeviceToHost);
             if (err != cudaSuccess) throw PSIEXCEPTION("cudaMemcpy failed in RV::compute_V");
             V_reference->subtract(V_AO);
@@ -2467,6 +2477,7 @@ void RV::compute_V(std::vector<SharedMatrix> ret) {
 
             // Add the VV10 contribution to Vxc
             auto VV10 = std::make_shared<Matrix>("VV10 AO Temp", nbf_, nbf_);
+            cuest_frame().potential_from_frame(d_Vxc);
             err = cudaMemcpy(VV10->get_pointer(0), d_Vxc, nbf2 * sizeof(double), cudaMemcpyDeviceToHost);
             if (err != cudaSuccess) {
                 cudaFree(d_Vxc);
@@ -2973,6 +2984,7 @@ void RV::compute_Vx_cuest(const std::vector<SharedMatrix>& Dx, const std::vector
     for (size_t i = 0; i < Dx.size(); ++i) {
         check_cuest_xc_cuda(cudaMemcpy(d_Dx, Dx[i]->get_pointer(0), nbf2 * sizeof(double), cudaMemcpyHostToDevice),
                             "D_x upload in RV::compute_Vx");
+        cuest_frame().density_to_frame(d_Dx);
         CHECK_CUEST(cuestXCNonsymmetricDensityComputeWorkspaceQuery(
             cuest_handle, cuest_xcint_plan_, approximation, nonsymmetric_parameters, &variable_buffersize_descriptor,
             &temporary_workspace_descriptor, nbf_, d_identity, d_Dx, d_response));
@@ -2995,6 +3007,7 @@ void RV::compute_Vx_cuest(const std::vector<SharedMatrix>& Dx, const std::vector
                                             potential_compute_parameters, &variable_buffersize_descriptor,
                                             temporary_workspace, d_potential, d_Vx));
         cuest_common::freeWorkspace(temporary_workspace);
+        cuest_frame().potential_from_frame(d_Vx);
         check_cuest_xc_cuda(cudaMemcpy(ret[i]->get_pointer(0), d_Vx, nbf2 * sizeof(double), cudaMemcpyDeviceToHost),
                             "Vx download in RV::compute_Vx");
     }
@@ -3882,6 +3895,7 @@ SharedMatrix RV::compute_gradient() {
         cudaFree(d_Vxc_grad_atom);
         cudaFree(d_Vxc_grad_grid);
 
+        cuest_frame().gradient_from_frame(*grad);
         return grad;
     }
 #endif
@@ -5084,6 +5098,8 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
         }
         auto Va_AO = std::make_shared<Matrix>("Va AO Temp", nbf_, nbf_);
         auto Vb_AO = std::make_shared<Matrix>("Vb AO Temp", nbf_, nbf_);
+        cuest_frame().potential_from_frame(d_Vxc_a);
+        cuest_frame().potential_from_frame(d_Vxc_b);
         err = cudaMemcpy(Va_AO->get_pointer(0), d_Vxc_a, nbf2 * sizeof(double), cudaMemcpyDeviceToHost);
         if (err != cudaSuccess) {
             cudaFree(d_Vxc_a);
@@ -5159,6 +5175,7 @@ void UV::compute_V(std::vector<SharedMatrix> ret) {
 
             // Add the VV10 contribution to Vxc
             auto VV10 = std::make_shared<Matrix>("VV10 AO Temp", nbf_, nbf_);
+            cuest_frame().potential_from_frame(d_Vxc_a);
             err = cudaMemcpy(VV10->get_pointer(0), d_Vxc_a, nbf2 * sizeof(double), cudaMemcpyDeviceToHost);
             if (err != cudaSuccess) {
                 throw PSIEXCEPTION("cudaMemcpy failed in UV::compute_V");
@@ -7034,6 +7051,7 @@ SharedMatrix UV::compute_gradient() {
         cudaFree(d_Vxc_grad_grid_a);
         cudaFree(d_Vxc_grad_grid_b);
 
+        cuest_frame().gradient_from_frame(*grad);
         return grad;
     }
 #endif

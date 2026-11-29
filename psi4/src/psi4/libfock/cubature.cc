@@ -3660,6 +3660,10 @@ OrientationMgr::OrientationMgr(std::shared_ptr<Molecule> mol) {
 
 namespace psi {
 
+std::shared_ptr<Matrix> grid_standard_orientation(std::shared_ptr<Molecule> mol) {
+    return OrientationMgr(mol).orientation();
+}
+
 class RadialPruneMgr {
    private:
     int nominal_order_;
@@ -3802,7 +3806,11 @@ void MolecularGrid::buildGridFromOptions(MolecularGridOptions const &opt, bool i
         cuestAtomGridParameters_t atom_grid_params;
         CHECK_CUEST(cuestParametersCreate(CUEST_ATOMGRID_PARAMETERS, &atom_grid_params));
         uint64_t natom = molecule_->natom();
-        Matrix geom = molecule_->geometry();
+        // Hand cuEST the geometry in the frame where psi4's rotated shells are axis-aligned,
+        // so its quadrature turns with the molecule (see cuESTFrame.h).
+        orientation_ = grid_standard_orientation(molecule_);
+        Matrix geom("cuEST grid geometry", natom, 3);
+        geom.gemm(false, false, 1.0, molecule_->geometry(), *orientation_, 0.0);
         RadialPruneMgr prune(opt);
 
         std::vector<cuestAtomGrid_t> atom_grids(natom);
