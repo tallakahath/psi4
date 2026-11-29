@@ -43,6 +43,7 @@
 #include "psi4/liboptions/liboptions.h"
 #include "psi4/psi4-dec.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -204,17 +205,10 @@ void cuESTJK::preiterations()
 
 bool cuESTJK::choose_integral_direct(cuestDFIntPlanParameters_t dfint_params, bool needs_df_exchange) {
     const std::string mode = options_.get_str("CUEST_DF_INTEGRAL_DIRECT");
-    if (mode == "FALSE" || needs_df_exchange) {
-        if (mode == "TRUE") {
-            throw PSIEXCEPTION(
-                "CUEST_DF_INTEGRAL_DIRECT TRUE gives a DF plan without the 3-index tensor, which psi4's cuEST DF exchange\n"
-                "  needs. Use it with pure functionals or SCF_TYPE DFDIRJ+COSX, or set it to AUTO or FALSE.");
-        }
-        return false;
-    }
-    if (mode == "TRUE" || !exchange_from_df_plan()) return true;
+    if (mode == "FALSE") return false;
+    if (mode == "TRUE" || (!needs_df_exchange && !exchange_from_df_plan())) return true;
 
-    // AUTO on a J-only route that would store the tensor: go direct only when the tensor cannot fit.
+    // AUTO: go direct only when the tensor cannot fit. Direct K comes from MO-transformed factors.
     cuestWorkspaceDescriptor_t persistent{}, temporary{};
     CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(cuest_handle, cuest_primary_basis_, cuest_auxiliary_basis_,
                                                    cuest_pair_list_, dfint_params, &persistent, &temporary, nullptr));
@@ -288,10 +282,72 @@ void cuESTJK::print_header() const {
     }
 }
 
-void cuESTJK::compute_JK() {
-    if (do_K_ && integral_direct_) {
-        throw PSIEXCEPTION("cuESTJK: exchange was requested from an integral-direct DF plan, which holds no 3-index tensor.");
+void cuESTJK::compute_integral_direct_K(size_t nocc, const double* left, const double* right, double* K) {
+    // K_mn = sum_{Q,i} B^Q_{i m}[left] B^Q_{i n}[right], B from the MO transform with an identity right side.
+    const size_t nao = primary_->nbf();
+    const size_t naux = auxiliary_->nbf();
+    const size_t count = right ? 2 : 1;
+    size_t free_bytes = 0, total_bytes = 0;
+    cudaMemGetInfo(&free_bytes, &total_bytes);
+    cuestDFMOIntegralsComputeParameters_t params;
+    CHECK_CUEST(cuestParametersCreate(CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS, reinterpret_cast<void**>(&params)));
+    cuestWorkspaceDescriptor_t variable{};
+    variable.deviceBufferSizeInBytes =
+        std::max<size_t>(std::max<size_t>(size_t(1) << 30, 4 * naux * nao * sizeof(double)),
+                         std::min<size_t>(free_bytes / 10, size_t(4) << 30));
+    const size_t fixed = sizeof(double) * nao * nao;
+    const size_t per_occ = sizeof(double) * count * naux * nao;
+    const size_t budget = static_cast<size_t>(0.8 * free_bytes);
+    if (budget <= fixed + per_occ + variable.deviceBufferSizeInBytes)
+        throw PSIEXCEPTION("cuESTJK: insufficient device memory for one occupied integral-direct exchange block.");
+    size_t block = std::min(nocc, (budget - fixed - variable.deviceBufferSizeInBytes) / per_occ);
+    cuestWorkspaceDescriptor_t scratch_desc{};
+    for (; block > 0; block /= 2) {
+        const uint64_t nl = block, nr = nao;
+        cuestWorkspaceDescriptor_t d{};
+        CHECK_CUEST(cuestDFMOIntegralsComputeWorkspaceQuery(cuest_handle, cuest_df_plan_, params, &variable, &d, 1, &nl,
+                                                            &nr, nullptr, nullptr, nullptr));
+        if (fixed + block * per_occ + d.deviceBufferSizeInBytes <= budget) {
+            scratch_desc = d;
+            break;
+        }
     }
+    if (!block) throw PSIEXCEPTION("cuESTJK: insufficient device memory for integral-direct exchange.");
+    cuestWorkspace_t* scratch = cuest_common::allocateWorkspace(&scratch_desc);
+    double* identity = nullptr;
+    double* factors = nullptr;
+    if (cudaMalloc(reinterpret_cast<void**>(&identity), fixed) != cudaSuccess ||
+        cudaMalloc(reinterpret_cast<void**>(&factors), block * per_occ) != cudaSuccess)
+        throw PSIEXCEPTION("cuESTJK: integral-direct exchange allocation failed.");
+    cudaMemset(identity, 0, fixed);
+    const double one = 1.0;
+    std::vector<double> ones(nao, 1.0);
+    cudaMemcpy2D(identity, (nao + 1) * sizeof(double), ones.data(), sizeof(double), sizeof(double), nao,
+                 cudaMemcpyHostToDevice);
+    for (size_t start = 0; start < nocc; start += block) {
+        const size_t n = std::min(block, nocc - start);
+        const uint64_t nl = n, nr = nao;
+        double* fl = factors;
+        double* fr = factors + (count == 2 ? n * naux * nao : 0);
+        CHECK_CUEST(cuestDFMOIntegralsCompute(cuest_handle, cuest_df_plan_, params, &variable, scratch, 1, &nl, &nr,
+                                              left + start * nao, identity, fl));
+        if (count == 2)
+            CHECK_CUEST(cuestDFMOIntegralsCompute(cuest_handle, cuest_df_plan_, params, &variable, scratch, 1, &nl,
+                                                  &nr, right + start * nao, identity, fr));
+        const double beta = start ? 1.0 : 0.0;
+        // Row-major K = Bl^T Br over the combined (Q, i) index: column-major K^T = Br^T Bl.
+        if (cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, nao, nao, naux * n, &one, fr, nao, fl, nao, &beta, K,
+                        nao) != CUBLAS_STATUS_SUCCESS)
+            throw PSIEXCEPTION("cuESTJK: integral-direct exchange GEMM failed.");
+        cudaDeviceSynchronize();
+    }
+    cudaFree(factors);
+    cudaFree(identity);
+    cuest_common::freeWorkspace(scratch);
+    CHECK_CUEST(cuestParametersDestroy(CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS, params));
+}
+
+void cuESTJK::compute_JK() {
     using clock = std::chrono::high_resolution_clock;
     auto t_total_start = clock::now();
  
@@ -330,7 +386,7 @@ void cuESTJK::compute_JK() {
         max_device = std::max(max_device, j_temp_desc->deviceBufferSizeInBytes);
     }
  
-    if (do_K_) {
+    if (do_K_ && !integral_direct_) {
         // Set K compute parameters prior to workspace query
         dfk_slices_ = options_.get_int("CUEST_DFK_SLICES");
         dfk_moduli_ = options_.get_int("CUEST_DFK_MODULI");
@@ -447,7 +503,9 @@ void cuESTJK::compute_JK() {
                 cudaMemcpy(d_C, C_row_major.data(), nC * c_bytes, cudaMemcpyHostToDevice);
                 auto tk1 = clock::now();
  
-                if (lr_symmetric_) {
+                if (integral_direct_) {
+                    compute_integral_direct_K(nocc, d_C, lr_symmetric_ ? nullptr : d_C + size_t(nocc) * nbf, d_K);
+                } else if (lr_symmetric_) {
                     CHECK_CUEST(cuestDFSymmetricExchangeCompute(
                         cuest_handle,
                         cuest_df_plan_,
