@@ -341,6 +341,12 @@ std::vector<std::pair<size_t, size_t>> blocks(size_t n, size_t b) {
     return out;
 }
 
+/// Orbital block cap from CUEST_DFMP2_BLOCK_LIMIT (0: limited by device memory only).
+size_t block_cap(Options& options, size_t n) {
+    const int cap = options.get_int("CUEST_DFMP2_BLOCK_LIMIT");
+    return cap > 0 ? std::min<size_t>(n, cap) : n;
+}
+
 double pair_threshold(Options& options) { return std::max(options.get_double("INTS_TOLERANCE"), 1.0E-14); }
 
 void set_math_mode(Options& options) {
@@ -405,7 +411,7 @@ void RDFMP2cuEST::occupied_pass(bool gradient) {
         if (gradient) scratch = std::max(scratch, plan.mo_deriv_scratch(n, v));
         return main_bytes(n) + sub_budget + scratch;
     };
-    const size_t nI = fit_rows(o, budget, total_bytes);
+    const size_t nI = fit_rows(block_cap(options_, o), budget, total_bytes);
     const size_t bsub = sub_edge(nI, v, nsub_buf, sub_budget);
     const bool single = nI == o;
     const bool gamma_on_host = gradient && !single;
@@ -520,7 +526,7 @@ void RDFMP2cuEST::occupied_pass(bool gradient) {
         auto vbytes = [&](size_t n) -> size_t {
             return 8 * Q * n * (nmo + ((whole && n == v) ? 0 : o)) + plan.mo_ints_scratch(n, nmo);
         };
-        const size_t nA = fit_rows(v, budget2, vbytes);
+        const size_t nA = fit_rows(block_cap(options_, v), budget2, vbytes);
         DeviceBuffer Bt(Q * nA * nmo), GA;
         if (!(whole && nA == v)) GA.reserve(Q * nA * o);
         for (const auto& [a0, na] : blocks(v, nA)) {
@@ -574,7 +580,7 @@ SharedMatrix RDFMP2cuEST::virtual_pass() {
     auto bytes = [&](size_t n) -> size_t {
         return 8 * Q * n * o * (n == v ? 1 : 2) + sub_budget + plan.mo_ints_scratch(n, o);
     };
-    const size_t nA = fit_rows(v, budget, bytes);
+    const size_t nA = fit_rows(block_cap(options_, v), budget, bytes);
     const size_t bsub = sub_edge(nA, o, 3, sub_budget);
     outfile->Printf("\t cuEST DF-MP2 virtual pass: %zu virtuals per block, %zu x %zu pair tiles\n\n", nA, bsub, bsub);
     DeviceBuffer BA(Q * nA * o), BB, Ibuf(bsub * o * bsub * o), Tbuf(bsub * o * bsub * o), tbuf(bsub * o * bsub * o);
@@ -752,7 +758,7 @@ void RDFMP2cuEST::form_gradient() {
         auto bytes = [&](size_t n) -> size_t {
             return 8 * Q * n * nmo + std::max(plan.mo_ints_scratch(n, nmo), plan.mo_deriv_scratch(n, nmo));
         };
-        const size_t nI = fit_rows(nocc, budget, bytes);
+        const size_t nI = fit_rows(block_cap(options_, nocc), budget, bytes);
         DeviceBuffer G(Q * nI * nmo);
         for (const auto& [i0, ni] : blocks(nocc, nI)) {
             plan.mo_ints(ni, dCo.get() + i0 * nso, nmo, dCP.get(), G.get());

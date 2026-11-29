@@ -2701,6 +2701,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Whether |globals__use_cuest| runs RHF DF-MP2 energies and gradients on the GPU. Other
         references raise an error while it is set. -*/
         options.add_bool("CUEST_DFMP2", true);
+        /*- Largest orbital block the cuEST DF-MP2 passes may use; 0 lets device memory decide. For
+        testing the blocked code paths !expert -*/
+        options.add_int("CUEST_DFMP2_BLOCK_LIMIT", 0);
     }
     if (name == "DFEP2" || options.read_globals()) {
         /*- MODULEDESCRIPTION Performs density-fitted EP2 computations for RHF reference wavefunctions. -*/
