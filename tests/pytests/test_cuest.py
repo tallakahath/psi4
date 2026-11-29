@@ -719,9 +719,10 @@ else:
 @uusing("cuest")
 @uusing("cuda_cc8")
 @pytest.mark.parametrize("route,expected", [
-    # TDDFT and CPHF response properties both go through RV::compute_Vx.
-    pytest.param('tdscf', 'XC response kernel', id='tdscf'),
-    pytest.param('polarizability', 'XC response kernel', id='polarizability'),
+    # Hybrid TDDFT and CPHF need RV::compute_Vx (cuEST only with CUDA LibXC) and exchange of
+    # nonsymmetric densities; whichever is missing raises first.
+    pytest.param('tdscf', 'XC response kernel|nonsymmetric densities', id='tdscf'),
+    pytest.param('polarizability', 'XC response kernel|nonsymmetric densities', id='polarizability'),
     pytest.param('sap_guess', 'SAP guess', id='sap_guess'),
     pytest.param('grac', 'GRAC asymptotic correction', id='grac'),
 ])
@@ -752,7 +753,7 @@ def test_cuest_unsupported_route(route, expected, tmp_path):
 
     # And the error must be the informative cuEST guard, naming the operation.
     assert 'has no cuEST implementation' in proc.stdout, f"unexpected error:\n{proc.stdout}"
-    assert expected in proc.stdout, (
+    assert any(e in proc.stdout for e in expected.split('|')), (
         f"cuEST '{route}' raised, but not from the expected guard "
         f"(wanted {expected!r}).\nstdout:\n{proc.stdout}"
     )
