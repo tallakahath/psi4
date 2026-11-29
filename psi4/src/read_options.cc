@@ -199,6 +199,10 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
     (orthogonalization, Fock diagonalization, densities, DIIS error, Lagrangian) through
     cuBLAS/cuSOLVER rather than host BLAS/LAPACK. -*/
     options.add_bool("CUEST_DEVICE_LINALG", true);
+    /*- Radial quadrature points per ECP center for cuEST effective core potential integrals. -*/
+    options.add_int("CUEST_ECP_RADIAL_POINTS", 200);
+    /*- Lebedev order (point count) per radial shell for cuEST effective core potential integrals. -*/
+    options.add_int("CUEST_ECP_SPHERICAL_POINTS", 590);
 
     // Note that case-insensitive options are only functional as
     //   globals, not as module-level, and should be defined sparingly

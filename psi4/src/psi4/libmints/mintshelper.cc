@@ -100,6 +100,7 @@ extern brianInt brianRestrictionType;
 #endif
 
 #ifdef USING_cuEST
+#include <algorithm>
 #include <cuest.h>
 #include <cuda_runtime.h>
 #include "psi4/libfock/cuESTCommon.h"
@@ -211,6 +212,8 @@ void MintsHelper::common_init() {
     cuest_pair_list_ws_ptr_ = nullptr;
     cuest_oeint_plan_ = nullptr;
     cuest_oeint_plan_ws_ptr_ = nullptr;
+    cuest_ecp_plan_ = nullptr;
+    cuest_ecp_plan_ws_ptr_ = nullptr;
 #endif
 
     // Print the molecule.
@@ -769,6 +772,9 @@ SharedMatrix MintsHelper::ao_potential(std::shared_ptr<BasisSet> bs1, std::share
 
 #ifdef USING_ecpint
 SharedMatrix MintsHelper::ao_ecp() {
+#ifdef USING_cuEST
+    if (use_cuest_deriv()) return ecp_cuest();
+#endif
     std::vector<std::shared_ptr<OneBodyAOInt>> ints_vec;
     for (size_t i = 0; i < nthread_; i++) {
         ints_vec.push_back(std::shared_ptr<OneBodyAOInt>(integral_->ao_ecp()));
@@ -1658,6 +1664,13 @@ std::vector<SharedMatrix> MintsHelper::so_angular_momentum() const {
 }
 
 std::vector<SharedMatrix> MintsHelper::ao_angular_momentum() {
+#ifdef USING_cuEST
+    if (use_cuest_deriv()) {
+        const double origin[3] = {0.0, 0.0, 0.0};
+        return {angular_momentum_cuest(0, origin, "AO Lx"), angular_momentum_cuest(1, origin, "AO Ly"),
+                angular_momentum_cuest(2, origin, "AO Lz")};
+    }
+#endif
     // Create a vector of matrices with the proper symmetry
     std::vector<SharedMatrix> angmom;
 
@@ -1672,6 +1685,14 @@ std::vector<SharedMatrix> MintsHelper::ao_angular_momentum() {
 }
 
 std::vector<SharedMatrix> MintsHelper::ao_dipole() {
+#ifdef USING_cuEST
+    if (use_cuest_deriv()) {
+        const double origin[3] = {0.0, 0.0, 0.0};
+        const uint32_t x[3] = {1, 0, 0}, y[3] = {0, 1, 0}, z[3] = {0, 0, 1};
+        return {multipole_cuest(x, origin, "AO Mux"), multipole_cuest(y, origin, "AO Muy"),
+                multipole_cuest(z, origin, "AO Muz")};
+    }
+#endif
     // Create a vector of matrices with the proper symmetry
     std::vector<SharedMatrix> dipole;
 
@@ -1686,6 +1707,16 @@ std::vector<SharedMatrix> MintsHelper::ao_dipole() {
 }
 
 std::vector<SharedMatrix> MintsHelper::ao_quadrupole() {
+#ifdef USING_cuEST
+    if (use_cuest_deriv()) {
+        const double origin[3] = {0.0, 0.0, 0.0};
+        const uint32_t xx[3] = {2, 0, 0}, xy[3] = {1, 1, 0}, xz[3] = {1, 0, 1};
+        const uint32_t yy[3] = {0, 2, 0}, yz[3] = {0, 1, 1}, zz[3] = {0, 0, 2};
+        return {multipole_cuest(xx, origin, "AO Quadrupole XX"), multipole_cuest(xy, origin, "AO Quadrupole XY"),
+                multipole_cuest(xz, origin, "AO Quadrupole XZ"), multipole_cuest(yy, origin, "AO Quadrupole YY"),
+                multipole_cuest(yz, origin, "AO Quadrupole YZ"), multipole_cuest(zz, origin, "AO Quadrupole ZZ")};
+    }
+#endif
     // Create a vector of matrices with the proper symmetry
     std::vector<SharedMatrix> quadrupole;
 
@@ -1745,11 +1776,21 @@ std::vector<SharedMatrix> MintsHelper::ao_multipoles(int order, const std::vecto
                 for (int xval = 0; xval < lx; ++xval) name += "X";
                 for (int yval = 0; yval < ly; ++yval) name += "Y";
                 for (int zval = 0; zval < lz; ++zval) name += "Z";
+#ifdef USING_cuEST
+                if (use_cuest_deriv()) {
+                    const uint32_t powers[3] = {uint32_t(lx), uint32_t(ly), uint32_t(lz)};
+                    ret.push_back(multipole_cuest(powers, origin.data(), name));
+                    continue;
+                }
+#endif
                 auto mat = std::make_shared<Matrix>(name, factory_->norb(), factory_->norb());
                 ret.push_back(mat);
             }
         }
     }
+#ifdef USING_cuEST
+    if (use_cuest_deriv()) return ret;
+#endif
     std::shared_ptr<OneBodyAOInt> multipole_int(integral_->ao_multipoles(order));
     multipole_int->set_origin(v3origin);
     multipole_int->compute(ret);
@@ -1879,6 +1920,9 @@ SharedMatrix MintsHelper::ao_potential_erf_complement(const std::vector<double> 
 }
 
 std::vector<SharedMatrix> MintsHelper::ao_nabla() {
+#ifdef USING_cuEST
+    if (use_cuest_deriv()) return {nabla_cuest(0, "AO Px"), nabla_cuest(1, "AO Py"), nabla_cuest(2, "AO Pz")};
+#endif
     // Create a vector of matrices with the proper symmetry
     std::vector<SharedMatrix> nabla;
 
@@ -2279,6 +2323,9 @@ SharedMatrix MintsHelper::perturb_grad(SharedMatrix D) {
 
 #ifdef USING_ecpint
 SharedMatrix MintsHelper::effective_core_potential_grad(SharedMatrix D) {
+#ifdef USING_cuEST
+    if (use_cuest_deriv()) return ecp_grad_cuest(D);
+#endif
     int natom = basisset_->molecule()->natom();
     auto grad = std::make_shared<Matrix>("Effective Core Potential Gradient", natom, 3);
 
@@ -2363,6 +2410,9 @@ SharedMatrix MintsHelper::effective_core_potential_grad(SharedMatrix D) {
 
 SharedMatrix MintsHelper::multipole_grad(SharedMatrix D, int order, const std::vector<double> &origin) {
     if (origin.size() != 3) throw PSIEXCEPTION("Origin argument must have length 3.");
+#ifdef USING_cuEST
+    if (use_cuest_deriv()) return multipole_grad_cuest(D, order, origin);
+#endif
     // Computes skeleton (Hellman-Feynman like) multipole derivatives for each perturbation
     double **Dp = D->pointer();
 
@@ -4510,6 +4560,18 @@ void MintsHelper::cuest_finalize()
         cuest_common::freeWorkspace(cuest_oeint_plan_ws_ptr_);
         cuest_oeint_plan_ws_ptr_ = nullptr;
     }
+    if (cuest_ecp_plan_ != nullptr) {
+        cuestECPIntPlanDestroy(cuest_ecp_plan_);
+        cuest_ecp_plan_ = nullptr;
+    }
+    if (cuest_ecp_plan_ws_ptr_ != nullptr) {
+        cuest_common::freeWorkspace(cuest_ecp_plan_ws_ptr_);
+        cuest_ecp_plan_ws_ptr_ = nullptr;
+    }
+    for (auto atom : cuest_ecp_atoms_) cuestECPAtomDestroy(atom);
+    cuest_ecp_atoms_.clear();
+    for (auto shell : cuest_ecp_shells_) cuestECPShellDestroy(shell);
+    cuest_ecp_shells_.clear();
 }
 
 void MintsHelper::form_S_cuest(SharedMatrix hostS) {
@@ -4736,6 +4798,292 @@ SharedMatrix MintsHelper::potential_grad_cuest(SharedMatrix D) {
     auto charge_grad = std::make_shared<Matrix>("Potential Charge Gradient", natom, 3);
     d_charge_grad.download(*charge_grad);
     grad->add(charge_grad);
+    return grad;
+}
+
+namespace {
+
+// Owns a cuEST parameters object for one call.
+class CuestParams {
+   public:
+    explicit CuestParams(cuestParametersType_t type) : type_(type) {
+        CHECK_CUEST(cuestParametersCreate(type_, &ptr_));
+    }
+    ~CuestParams() { cuestParametersDestroy(type_, ptr_); }
+    CuestParams(const CuestParams&) = delete;
+    CuestParams& operator=(const CuestParams&) = delete;
+    void* get() const { return ptr_; }
+
+   private:
+    cuestParametersType_t type_;
+    void* ptr_ = nullptr;
+};
+
+// Sizes and allocates the temporary workspace with query, then runs compute on it.
+template <typename Query, typename Compute>
+void cuest_run(Query query, Compute compute) {
+    cuestWorkspaceDescriptor_t desc;
+    CHECK_CUEST(query(&desc));
+    cuestWorkspace_t* ws = cuest_common::allocateWorkspace(&desc);
+    try {
+        CHECK_CUEST(compute(ws));
+    } catch (...) {
+        cuest_common::freeWorkspace(ws);
+        throw;
+    }
+    cuest_common::freeWorkspace(ws);
+}
+
+std::vector<uint64_t> all_atoms(size_t natom) {
+    std::vector<uint64_t> atoms(natom);
+    for (size_t A = 0; A < natom; ++A) atoms[A] = A;
+    return atoms;
+}
+
+}  // namespace
+
+SharedMatrix MintsHelper::multipole_cuest(const uint32_t powers[3], const double origin[3], const std::string& name) {
+    size_t nbf = basisset_->nbf();
+    cuest_linalg::DeviceBuffer d_M(nbf * nbf);
+    CuestParams params(CUEST_MULTIPOLECOMPUTE_PARAMETERS);
+    cuest_run(
+        [&](cuestWorkspaceDescriptor_t* desc) {
+            return cuestMultipoleComputeWorkspaceQuery(cuest_handle, cuest_oeint_plan_, params.get(), desc, powers,
+                                                       origin, d_M.get());
+        },
+        [&](cuestWorkspace_t* ws) {
+            return cuestMultipoleCompute(cuest_handle, cuest_oeint_plan_, params.get(), ws, powers, origin,
+                                         d_M.get());
+        });
+    auto M = std::make_shared<Matrix>(name, nbf, nbf);
+    d_M.download(*M);
+    // psi4 folds the electron charge into its multipole integrals
+    M->scale(-1.0);
+    return M;
+}
+
+SharedMatrix MintsHelper::nabla_cuest(int component, const std::string& name) {
+    size_t nbf = basisset_->nbf();
+    cuest_linalg::DeviceBuffer d_M(nbf * nbf);
+    CuestParams params(CUEST_NABLACOMPUTE_PARAMETERS);
+    auto comp = static_cast<cuestNablaComputeParametersComponent_t>(component);
+    cuest_run(
+        [&](cuestWorkspaceDescriptor_t* desc) {
+            return cuestNablaComputeWorkspaceQuery(cuest_handle, cuest_oeint_plan_, params.get(), desc, comp,
+                                                   d_M.get());
+        },
+        [&](cuestWorkspace_t* ws) {
+            return cuestNablaCompute(cuest_handle, cuest_oeint_plan_, params.get(), ws, comp, d_M.get());
+        });
+    auto M = std::make_shared<Matrix>(name, nbf, nbf);
+    d_M.download(*M);
+    return M;
+}
+
+SharedMatrix MintsHelper::angular_momentum_cuest(int component, const double origin[3], const std::string& name) {
+    size_t nbf = basisset_->nbf();
+    cuest_linalg::DeviceBuffer d_M(nbf * nbf);
+    CuestParams params(CUEST_ANGULARMOMENTUMCOMPUTE_PARAMETERS);
+    auto comp = static_cast<cuestAngularMomentumComputeParametersComponent_t>(component);
+    cuest_run(
+        [&](cuestWorkspaceDescriptor_t* desc) {
+            return cuestAngularMomentumComputeWorkspaceQuery(cuest_handle, cuest_oeint_plan_, params.get(), desc,
+                                                             comp, origin, d_M.get());
+        },
+        [&](cuestWorkspace_t* ws) {
+            return cuestAngularMomentumCompute(cuest_handle, cuest_oeint_plan_, params.get(), ws, comp, origin,
+                                               d_M.get());
+        });
+    auto M = std::make_shared<Matrix>(name, nbf, nbf);
+    d_M.download(*M);
+    return M;
+}
+
+SharedMatrix MintsHelper::multipole_grad_cuest(SharedMatrix D, int order, const std::vector<double>& origin) {
+    if (origin.size() != 3) throw PSIEXCEPTION("Origin argument must have length 3.");
+    size_t natom = basisset_->molecule()->natom();
+    int nmult = (order + 1) * (order + 2) * (order + 3) / 6 - 1;
+    auto ret = std::make_shared<Matrix>("Multipole dervatives (pert*component, i.e. 3NxN_mult)", 3 * natom, nmult);
+    auto d_D = upload_cuest_density(D, basisset_->nbf());
+    cuest_linalg::DeviceBuffer d_grad(natom * 3);
+    std::vector<double> grad(natom * 3);
+    CuestParams params(CUEST_MULTIPOLEDERIVATIVECOMPUTE_PARAMETERS);
+    int chunk = 0;
+    for (int l = 1; l <= order; ++l) {
+        for (int ii = 0; ii <= l; ii++) {
+            for (int lz = 0; lz <= ii; lz++, chunk++) {
+                const uint32_t powers[3] = {uint32_t(l - ii), uint32_t(ii - lz), uint32_t(lz)};
+                cuest_run(
+                    [&](cuestWorkspaceDescriptor_t* desc) {
+                        return cuestMultipoleDerivativeComputeWorkspaceQuery(cuest_handle, cuest_oeint_plan_,
+                                                                             params.get(), desc, powers,
+                                                                             origin.data(), d_D.get(), d_grad.get());
+                    },
+                    [&](cuestWorkspace_t* ws) {
+                        return cuestMultipoleDerivativeCompute(cuest_handle, cuest_oeint_plan_, params.get(), ws,
+                                                               powers, origin.data(), d_D.get(), d_grad.get());
+                    });
+                d_grad.download(grad.data(), grad.size());
+                for (size_t k = 0; k < 3 * natom; ++k) ret->set(k, chunk, -grad[k]);
+            }
+        }
+    }
+    return ret;
+}
+
+SharedMatrix MintsHelper::overlap_hessian_skeleton_cuest(SharedMatrix M) {
+    if (!use_cuest_deriv()) throw PSIEXCEPTION("overlap_hessian_skeleton_cuest needs USE_CUEST");
+    size_t natom = basisset_->molecule()->natom();
+    auto atoms = all_atoms(natom);
+    auto d_M = upload_cuest_density(M, basisset_->nbf());
+    cuest_linalg::DeviceBuffer d_H(9 * natom * natom);
+    CuestParams params(CUEST_OVERLAPHESSIANSKELETONCOMPUTE_PARAMETERS);
+    cuest_run(
+        [&](cuestWorkspaceDescriptor_t* desc) {
+            return cuestOverlapHessianSkeletonComputeWorkspaceQuery(cuest_handle, cuest_oeint_plan_, params.get(),
+                                                                    desc, natom, atoms.data(), natom, atoms.data(),
+                                                                    d_M.get(), d_H.get());
+        },
+        [&](cuestWorkspace_t* ws) {
+            return cuestOverlapHessianSkeletonCompute(cuest_handle, cuest_oeint_plan_, params.get(), ws, natom,
+                                                      atoms.data(), natom, atoms.data(), d_M.get(), d_H.get());
+        });
+    auto H = std::make_shared<Matrix>("Overlap Hessian", 3 * natom, 3 * natom);
+    d_H.download(*H);
+    return H;
+}
+
+SharedMatrix MintsHelper::kinetic_hessian_skeleton_cuest(SharedMatrix M) {
+    if (!use_cuest_deriv()) throw PSIEXCEPTION("kinetic_hessian_skeleton_cuest needs USE_CUEST");
+    size_t natom = basisset_->molecule()->natom();
+    auto atoms = all_atoms(natom);
+    auto d_M = upload_cuest_density(M, basisset_->nbf());
+    cuest_linalg::DeviceBuffer d_H(9 * natom * natom);
+    CuestParams params(CUEST_KINETICHESSIANSKELETONCOMPUTE_PARAMETERS);
+    cuest_run(
+        [&](cuestWorkspaceDescriptor_t* desc) {
+            return cuestKineticHessianSkeletonComputeWorkspaceQuery(cuest_handle, cuest_oeint_plan_, params.get(),
+                                                                    desc, natom, atoms.data(), natom, atoms.data(),
+                                                                    d_M.get(), d_H.get());
+        },
+        [&](cuestWorkspace_t* ws) {
+            return cuestKineticHessianSkeletonCompute(cuest_handle, cuest_oeint_plan_, params.get(), ws, natom,
+                                                      atoms.data(), natom, atoms.data(), d_M.get(), d_H.get());
+        });
+    auto H = std::make_shared<Matrix>("Kinetic Hessian", 3 * natom, 3 * natom);
+    d_H.download(*H);
+    return H;
+}
+
+namespace {
+// Device scratch for the ECP quadrature: a fixed 2 GiB.
+cuestWorkspaceDescriptor_t ecp_variable_buffer() {
+    cuestWorkspaceDescriptor_t d{};
+    d.hostBufferSizeInBytes = 0;
+    d.deviceBufferSizeInBytes = size_t(2) << 30;
+    return d;
+}
+}  // namespace
+
+void MintsHelper::cuest_ecp_initialize() {
+    if (cuest_ecp_plan_ != nullptr) return;
+    if (!basisset_->has_ECP()) throw PSIEXCEPTION("cuEST ECP integrals requested for a basis without ECPs");
+    auto mol = basisset_->molecule();
+    size_t natom = mol->natom();
+
+    CuestParams shell_params(CUEST_ECPSHELL_PARAMETERS);
+    CuestParams atom_params(CUEST_ECPATOM_PARAMETERS);
+    std::vector<uint64_t> active;
+    for (size_t A = 0; A < natom; ++A) {
+        int nshell = basisset_->n_ecp_shell_on_center(A);
+        if (nshell == 0) continue;
+        // cuEST wants one semi-local shell per L < Lmax in order, plus the local (L = Lmax) shell
+        int lmax = 0;
+        for (int n = 0; n < nshell; ++n) lmax = std::max(lmax, basisset_->ecp_shell(basisset_->ecp_shell_on_center(A, n)).am());
+        if (nshell != lmax + 1) throw PSIEXCEPTION("cuEST ECPs need exactly one shell per angular momentum up to Lmax");
+        std::vector<cuestECPShell_t> by_l(lmax + 1, nullptr);
+        for (int n = 0; n < nshell; ++n) {
+            const GaussianShell& sh = basisset_->ecp_shell(basisset_->ecp_shell_on_center(A, n));
+            int nprim = sh.nprimitive();
+            std::vector<uint64_t> powers(nprim);
+            std::vector<double> coefs(nprim), exps(nprim);
+            for (int p = 0; p < nprim; ++p) {
+                powers[p] = static_cast<uint64_t>(sh.nval(p));
+                coefs[p] = sh.coef(p);
+                exps[p] = sh.exp(p);
+            }
+            if (by_l[sh.am()] != nullptr) throw PSIEXCEPTION("cuEST ECPs need exactly one shell per angular momentum");
+            CHECK_CUEST(cuestECPShellCreate(cuest_handle, sh.am(), nprim, powers.data(), coefs.data(), exps.data(),
+                                            shell_params.get(), &by_l[sh.am()]));
+            cuest_ecp_shells_.push_back(by_l[sh.am()]);
+        }
+        cuestECPAtom_t atom;
+        CHECK_CUEST(cuestECPAtomCreate(cuest_handle, basisset_->n_ecp_core(mol->label(A)), lmax, by_l.data(),
+                                       by_l[lmax], atom_params.get(), &atom));
+        cuest_ecp_atoms_.push_back(atom);
+        active.push_back(A);
+    }
+
+    CuestParams plan_params(CUEST_ECPINTPLAN_PARAMETERS);
+    uint64_t nradial = options_.get_int("CUEST_ECP_RADIAL_POINTS");
+    uint64_t nspherical = options_.get_int("CUEST_ECP_SPHERICAL_POINTS");
+    CHECK_CUEST(cuestParametersConfigure(CUEST_ECPINTPLAN_PARAMETERS, plan_params.get(),
+                                         CUEST_ECPINTPLAN_PARAMETERS_RADIAL_NUM_POINT, &nradial, sizeof(nradial)));
+    CHECK_CUEST(cuestParametersConfigure(CUEST_ECPINTPLAN_PARAMETERS, plan_params.get(),
+                                         CUEST_ECPINTPLAN_PARAMETERS_SPHERICAL_NUM_POINT, &nspherical,
+                                         sizeof(nspherical)));
+    auto geom = mol->geometry();
+    cuestWorkspaceDescriptor_t persistent_desc, temporary_desc;
+    CHECK_CUEST(cuestECPIntPlanCreateWorkspaceQuery(cuest_handle, basisset_->cuest_basis(), geom.pointer()[0],
+                                                    active.size(), active.data(), cuest_ecp_atoms_.data(),
+                                                    plan_params.get(), &persistent_desc, &temporary_desc, nullptr));
+    cuest_ecp_plan_ws_ptr_ = cuest_common::allocateWorkspace(&persistent_desc);
+    cuestWorkspace_t* temporary = cuest_common::allocateWorkspace(&temporary_desc);
+    cuestStatus_t status =
+        cuestECPIntPlanCreate(cuest_handle, basisset_->cuest_basis(), geom.pointer()[0], active.size(),
+                              active.data(), cuest_ecp_atoms_.data(), plan_params.get(), cuest_ecp_plan_ws_ptr_,
+                              temporary, &cuest_ecp_plan_);
+    cuest_common::freeWorkspace(temporary);
+    CHECK_CUEST(status);
+}
+
+SharedMatrix MintsHelper::ecp_cuest() {
+    cuest_ecp_initialize();
+    size_t nbf = basisset_->nbf();
+    cuest_linalg::DeviceBuffer d_M(nbf * nbf);
+    CuestParams params(CUEST_ECPCOMPUTE_PARAMETERS);
+    auto variable = ecp_variable_buffer();
+    cuest_run(
+        [&](cuestWorkspaceDescriptor_t* desc) {
+            return cuestECPComputeWorkspaceQuery(cuest_handle, cuest_ecp_plan_, params.get(), &variable, desc,
+                                                 d_M.get());
+        },
+        [&](cuestWorkspace_t* ws) {
+            return cuestECPCompute(cuest_handle, cuest_ecp_plan_, params.get(), &variable, ws, d_M.get());
+        });
+    auto M = std::make_shared<Matrix>("AO-basis ECP Ints", nbf, nbf);
+    d_M.download(*M);
+    return M;
+}
+
+SharedMatrix MintsHelper::ecp_grad_cuest(SharedMatrix D) {
+    cuest_ecp_initialize();
+    size_t natom = basisset_->molecule()->natom();
+    auto d_D = upload_cuest_density(D, basisset_->nbf());
+    cuest_linalg::DeviceBuffer d_grad(natom * 3);
+    CuestParams params(CUEST_ECPDERIVATIVECOMPUTE_PARAMETERS);
+    auto variable = ecp_variable_buffer();
+    cuest_run(
+        [&](cuestWorkspaceDescriptor_t* desc) {
+            return cuestECPDerivativeComputeWorkspaceQuery(cuest_handle, cuest_ecp_plan_, params.get(), &variable,
+                                                           desc, d_D.get(), d_grad.get());
+        },
+        [&](cuestWorkspace_t* ws) {
+            return cuestECPDerivativeCompute(cuest_handle, cuest_ecp_plan_, params.get(), &variable, ws, d_D.get(),
+                                             d_grad.get());
+        });
+    auto grad = std::make_shared<Matrix>("Effective Core Potential Gradient", natom, 3);
+    d_grad.download(*grad);
     return grad;
 }
 #endif
