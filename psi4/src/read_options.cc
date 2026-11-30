@@ -2708,6 +2708,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Print the cuEST plan and scratch sizes the GPU DF-MP2 would need and return a zero
         energy instead of computing it. For sizing hardware !expert -*/
         options.add_bool("CUEST_DFMP2_PROBE_MEMORY", false);
+        /*- Mantissa bits for cuEST fixed-point emulation in the GPU DF-MP2 three-index fitting and MO
+        transforms; 0 keeps them in native FP64. !expert -*/
+        options.add_int("CUEST_DFMP2_EMULATION_BITS", 0);
     }
     if (name == "DFEP2" || options.read_globals()) {
         /*- MODULEDESCRIPTION Performs density-fitted EP2 computations for RHF reference wavefunctions. -*/
