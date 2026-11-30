@@ -76,6 +76,13 @@ size_t free_device_bytes() {
     return free_bytes;
 }
 
+/// Device bytes our buffers plus SDK scratch may use: free memory less a margin for cuBLAS and the context.
+size_t device_budget() {
+    const size_t free_bytes = free_device_bytes();
+    const size_t margin = std::max<size_t>(size_t(2) << 30, free_bytes / 50);
+    return free_bytes > margin ? free_bytes - margin : 0;
+}
+
 void sync() { check_cuda(cudaStreamSynchronize(stream_handle), "cudaStreamSynchronize"); }
 
 /// cuEST's batching buffer, sized for at least one left orbital of [naux, nright].
@@ -195,16 +202,16 @@ class CuestDFPlan {
         CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, params,
                                              CUEST_DFINTPLAN_PARAMETERS_FITTING_CUTOFF, &fitting_condition,
                                              sizeof(double)));
+        CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(cuest_handle, pbasis, abasis, pairs_, params, &persistent,
+                                                       &temporary, nullptr));
+        stored_bytes_ = persistent.deviceBufferSizeInBytes + temporary.deviceBufferSizeInBytes;
         if (direct_mode == "TRUE") {
             direct_ = true;
         } else if (direct_mode == "FALSE") {
             direct_ = false;
         } else {
             // A stored tensor speeds up the repeated MO transforms but must leave room for them.
-            CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(cuest_handle, pbasis, abasis, pairs_, params, &persistent,
-                                                           &temporary, nullptr));
-            direct_ = persistent.deviceBufferSizeInBytes + temporary.deviceBufferSizeInBytes >
-                      0.35 * free_device_bytes();
+            direct_ = stored_bytes_ > 0.35 * free_device_bytes();
         }
         int32_t direct = direct_ ? 1 : 0;
         CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, params,
@@ -239,6 +246,8 @@ class CuestDFPlan {
 
     cuestDFIntPlan_t get() const { return plan_; }
     bool direct() const { return direct_; }
+    /// Device bytes a plan with a stored 3-index tensor needs to be created.
+    size_t stored_bytes() const { return stored_bytes_; }
 
     /// Device bytes of scratch mo_ints needs for an nl x nr transform.
     size_t mo_ints_scratch(size_t nl, size_t nr) const {
@@ -316,6 +325,7 @@ class CuestDFPlan {
 
    private:
     bool direct_ = false;
+    size_t stored_bytes_ = 0;
     cuestAOPairList_t pairs_ = nullptr;
     cuestDFIntPlan_t plan_ = nullptr;
     cuestDFMOIntegralsComputeParameters_t mo_params_ = nullptr;
@@ -408,12 +418,12 @@ void RDFMP2cuEST::occupied_pass(bool gradient) {
     // Device bytes per occupied row: B_I and B_J (energy); B_I, Gamma_I and a (Q|i p) slab that
     // also holds B_J (gradient).
     const size_t nsub_buf = gradient ? 3 : 1;
-    const size_t budget = static_cast<size_t>(0.85 * free_device_bytes());
+    const size_t budget = device_budget();
     auto main_bytes = [&](size_t n) -> size_t {
         const size_t per_row = gradient ? 2 * v + nmo : (n == o ? 1 : 2) * v;
         return 8 * Q * n * per_row;
     };
-    const size_t sub_budget = budget / 5;
+    const size_t sub_budget = std::min(budget / 5, size_t(4) << 30);
     auto total_bytes = [&](size_t n) -> size_t {
         size_t scratch = plan.mo_ints_scratch(n, gradient ? nmo : v);
         if (gradient) scratch = std::max(scratch, plan.mo_deriv_scratch(n, v));
@@ -429,7 +439,8 @@ void RDFMP2cuEST::occupied_pass(bool gradient) {
     const bool gamma_on_host = gradient && !single;
     outfile->Printf("\t cuEST DF-MP2 occupied pass: %zu occupied per block (%zu blocks), %zu x %zu pair tiles%s\n",
                     nI, (o + nI - 1) / nI, bsub, bsub,
-                    gradient ? (gamma_on_host ? ", Gamma staged on the host" : ", Gamma on the device") : "");
+                    single ? (gradient ? ", Gamma on the device" : "")
+                           : (gradient ? ", B and Gamma staged on the host" : ", B staged on the host"));
 
     DeviceBuffer BI(Q * nI * v);
     DeviceBuffer W1;  // B_J (multi-block) and, for gradients, (Q|ip)
@@ -455,16 +466,43 @@ void RDFMP2cuEST::occupied_pass(bool gradient) {
 
     auto occ = blocks(o, nI);
     double t_ints = 0.0, t_pairs = 0.0, t_deriv = 0.0, t_lag = 0.0;
+    // Several blocks: transform each B_I once and stage it on the host, since a transform from an
+    // integral-direct plan recomputes the 3-index integrals.
+    std::vector<double> b_host;
+    auto load_b = [&](size_t j0, size_t nj, double* dst) {
+        check_cuda(cudaMemcpy2DAsync(dst, nj * v * sizeof(double), b_host.data() + j0 * v, o * v * sizeof(double),
+                                     nj * v * sizeof(double), Q, cudaMemcpyHostToDevice, stream_handle),
+                   "B upload");
+        sync();
+    };
+    if (!single) {
+        b_host.resize(Q * o * v);
+        t_ints += timed([&] {
+            for (const auto& [j0, nj] : occ) {
+                plan.mo_ints(nj, dCo.get() + j0 * nso, v, dCv.get(), BI.get());
+                check_cuda(cudaMemcpy2DAsync(b_host.data() + j0 * v, o * v * sizeof(double), BI.get(),
+                                             nj * v * sizeof(double), nj * v * sizeof(double), Q,
+                                             cudaMemcpyDeviceToHost, stream_handle),
+                           "B download");
+                sync();
+            }
+        });
+    }
     for (size_t bi = 0; bi < occ.size(); bi++) {
         const auto [i0, ni] = occ[bi];
-        t_ints += timed([&] { plan.mo_ints(ni, dCo.get() + i0 * nso, v, dCv.get(), BI.get()); });
+        t_ints += timed([&] {
+            if (single)
+                plan.mo_ints(ni, dCo.get() + i0 * nso, v, dCv.get(), BI.get());
+            else
+                load_b(i0, ni, BI.get());
+        });
         if (gradient) zero(GI, Q * ni * v);
         for (size_t bj = 0; bj < occ.size(); bj++) {
             if (!gradient && bj > bi) break;
             const auto [j0, nj] = occ[bj];
             const double* BJ = BI.get();
             if (bj != bi) {
-                t_ints += timed([&] { plan.mo_ints(nj, dCo.get() + j0 * nso, v, dCv.get(), W1.get()); });
+                t_ints += timed([&] { load_b(j0, nj, W1.get()); });
                 BJ = W1.get();
             }
             t_pairs += timed([&] {
@@ -533,7 +571,7 @@ void RDFMP2cuEST::occupied_pass(bool gradient) {
     phase_s_["lagrangian"] += timed([&] {
         DeviceBuffer dY(nmo * o);
         zero(dY, nmo * o);
-        const size_t budget2 = static_cast<size_t>(0.85 * free_device_bytes());
+        const size_t budget2 = device_budget();
         const bool whole = !gamma_on_host;
         auto vbytes = [&](size_t n) -> size_t {
             return 8 * Q * n * (nmo + ((whole && n == v) ? 0 : o)) + plan.mo_ints_scratch(n, nmo);
@@ -587,8 +625,8 @@ SharedMatrix RDFMP2cuEST::virtual_pass() {
     zero(denergy, 2);
     zero(dPij, o * o);
 
-    const size_t budget = static_cast<size_t>(0.85 * free_device_bytes());
-    const size_t sub_budget = budget / 5;
+    const size_t budget = device_budget();
+    const size_t sub_budget = std::min(budget / 5, size_t(4) << 30);
     auto bytes = [&](size_t n) -> size_t {
         return 8 * Q * n * o * (n == v ? 1 : 2) + sub_budget + plan.mo_ints_scratch(n, o);
     };
@@ -630,8 +668,42 @@ SharedMatrix RDFMP2cuEST::virtual_pass() {
     return Pij;
 }
 
+void RDFMP2cuEST::probe_memory() {
+    const size_t nso = basisset_->nbf();
+    const size_t o = Caocc_->colspi()[0], v = Cavir_->colspi()[0];
+    const size_t nmo = nmopi_.sum(), nocc = nalpha_;
+    auto jkfit = get_basisset("DF_BASIS_SCF");
+    const double tol = options_.get_double("DF_FITTING_CONDITION");
+    auto mib = [](size_t b) { return b >> 20; };
+    size_t free_bytes = 0, total_bytes = 0;
+    cudaMemGetInfo(&free_bytes, &total_bytes);
+    outfile->Printf("PROBE dims nbf=%zu nmo=%zu nocc=%zu o=%zu v=%zu naux_ri=%zu naux_jk=%zu\n", nso, nmo, nocc, o, v,
+                    ribasis_->nbf(), jkfit->nbf());
+    outfile->Printf("PROBE device free_mib=%zu total_mib=%zu\n", mib(free_bytes), mib(total_bytes));
+    {
+        CuestDFPlan ri(basisset_, ribasis_, 1.0, "TRUE", pair_threshold(options_), tol);
+        outfile->Printf("PROBE ri stored_mib=%zu mo_ints_vir_mib=%zu mo_ints_all_mib=%zu deriv_mib=%zu\n",
+                        mib(ri.stored_bytes()), mib(ri.mo_ints_scratch(1, v)), mib(ri.mo_ints_scratch(1, nmo)),
+                        mib(ri.mo_deriv_scratch(1, v)));
+        for (size_t nl : {o, std::max<size_t>(1, o / 2), std::max<size_t>(1, o / 4), std::max<size_t>(1, o / 8),
+                          size_t(1)})
+            for (size_t nr : {v, std::max<size_t>(1, v / 8), size_t(16)})
+                outfile->Printf("PROBE ri_batch nleft=%zu nright=%zu mo_ints_mib=%zu deriv_mib=%zu\n", nl, nr,
+                                mib(ri.mo_ints_scratch(nl, nr)), mib(ri.mo_deriv_scratch(nl, nr)));
+    }
+    {
+        CuestDFPlan jk(basisset_, jkfit, 1.0, "TRUE", pair_threshold(options_), tol);
+        outfile->Printf("PROBE jk stored_mib=%zu mo_ints_ao_mib=%zu deriv_mib=%zu\n", mib(jk.stored_bytes()),
+                        mib(jk.mo_ints_scratch(1, nso)), mib(jk.mo_deriv_scratch(1, nmo)));
+    }
+}
+
 double RDFMP2cuEST::compute_energy() {
     print_header();
+    if (options_.get_bool("CUEST_DFMP2_PROBE_MEMORY")) {
+        probe_memory();
+        return 0.0;
+    }
     if (Caocc_->colspi()[0] == 0 || Cavir_->colspi()[0] == 0) return DFMP2::compute_energy();
     timer_on("DFMP2 Singles");
     form_singles();
@@ -767,7 +839,7 @@ void RDFMP2cuEST::form_gradient() {
         auto CP = linalg::doublet(C, P2F);
         CP->scale(-0.5);
         DeviceBuffer dCP = upload(transposed(*CP));
-        const size_t budget = static_cast<size_t>(0.85 * free_device_bytes());
+        const size_t budget = device_budget();
         auto bytes = [&](size_t n) -> size_t {
             return 8 * Q * n * nmo + std::max(plan.mo_ints_scratch(n, nmo), plan.mo_deriv_scratch(n, nmo));
         };

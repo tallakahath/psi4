@@ -2704,6 +2704,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Largest orbital block the cuEST DF-MP2 passes may use; 0 lets device memory decide. For
         testing the blocked code paths !expert -*/
         options.add_int("CUEST_DFMP2_BLOCK_LIMIT", 0);
+        /*- Print the cuEST plan and scratch sizes the GPU DF-MP2 would need and return a zero
+        energy instead of computing it. For sizing hardware !expert -*/
+        options.add_bool("CUEST_DFMP2_PROBE_MEMORY", false);
     }
     if (name == "DFEP2" || options.read_globals()) {
         /*- MODULEDESCRIPTION Performs density-fitted EP2 computations for RHF reference wavefunctions. -*/
