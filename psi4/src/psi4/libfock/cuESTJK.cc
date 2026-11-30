@@ -317,8 +317,7 @@ void cuESTJK::compute_integral_direct_K(size_t nocc, const double* left, const d
         cuestWorkspaceDescriptor_t d{};
         CHECK_CUEST(cuestDFMOIntegralsComputeWorkspaceQuery(cuest_handle, cuest_df_plan_, params, &variable, &d, 1, &nl,
                                                             &nr, nullptr, nullptr, nullptr));
-        // Size the block with 2x output headroom next to the queried scratch.
-        if (fixed + 2 * block * per_occ + d.deviceBufferSizeInBytes <= budget) break;
+        if (fixed + block * per_occ + d.deviceBufferSizeInBytes <= budget) break;
     }
     if (!block) throw PSIEXCEPTION("cuESTJK: insufficient device memory for integral-direct exchange.");
     double* identity = nullptr;
