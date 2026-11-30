@@ -46,6 +46,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -159,6 +160,14 @@ void cuESTJK::preiterations()
         CUEST_DFINTPLAN_PARAMETERS_LRC_EXCHANGE_OMEGA,
         &lr_exchange_omega,
         sizeof(double)));
+
+    // Fit like psi4's DF JK: drop metric eigenvalues below condition_ x the largest.
+    auto fitting_algorithm = CUEST_DFINTPLAN_PARAMETERS_FITTING_ALGORITHM_MATRIXPOWER;
+    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params,
+                                         CUEST_DFINTPLAN_PARAMETERS_FITTING_ALGORITHM, &fitting_algorithm,
+                                         sizeof(fitting_algorithm)));
+    CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, dfint_params,
+                                         CUEST_DFINTPLAN_PARAMETERS_FITTING_CUTOFF, &condition_, sizeof(double)));
 
     integral_direct_ = choose_integral_direct(dfint_params, df_exchange && (do_K_ || do_wK_));
     int32_t integral_direct = integral_direct_ ? 1 : 0;
@@ -301,51 +310,78 @@ void cuESTJK::compute_integral_direct_K(size_t nocc, const double* left, const d
     const size_t budget = static_cast<size_t>(0.85 * free_bytes);
     if (budget <= fixed + per_occ + variable.deviceBufferSizeInBytes)
         throw PSIEXCEPTION("cuESTJK: insufficient device memory for one occupied integral-direct exchange block.");
-    size_t block = std::min(nocc, (budget - fixed - variable.deviceBufferSizeInBytes) / per_occ);
-    cuestWorkspaceDescriptor_t scratch_desc{};
+    // Keep each [naux, block, nao] output under 2^31 elements.
+    const size_t int_limit = std::max<size_t>(1, size_t(std::numeric_limits<int32_t>::max()) / (naux * nao));
+    size_t block = std::min({nocc, int_limit, (budget - fixed - variable.deviceBufferSizeInBytes) / per_occ});
     for (; block > 0; block /= 2) {
         const uint64_t nl = block, nr = nao;
         cuestWorkspaceDescriptor_t d{};
         CHECK_CUEST(cuestDFMOIntegralsComputeWorkspaceQuery(cuest_handle, cuest_df_plan_, params, &variable, &d, 1, &nl,
                                                             &nr, nullptr, nullptr, nullptr));
         // Size the block with 2x output headroom next to the queried scratch.
-        if (fixed + 2 * block * per_occ + d.deviceBufferSizeInBytes <= budget) {
-            scratch_desc = d;
-            break;
-        }
+        if (fixed + 2 * block * per_occ + d.deviceBufferSizeInBytes <= budget) break;
     }
     if (!block) throw PSIEXCEPTION("cuESTJK: insufficient device memory for integral-direct exchange.");
-    cuestWorkspace_t* scratch = cuest_common::allocateWorkspace(&scratch_desc);
     double* identity = nullptr;
-    double* factors = nullptr;
-    if (cudaMalloc(reinterpret_cast<void**>(&identity), fixed) != cudaSuccess ||
-        cudaMalloc(reinterpret_cast<void**>(&factors), block * per_occ) != cudaSuccess)
+    if (cudaMalloc(reinterpret_cast<void**>(&identity), fixed) != cudaSuccess)
         throw PSIEXCEPTION("cuESTJK: integral-direct exchange allocation failed.");
     cudaMemset(identity, 0, fixed);
     const double one = 1.0;
     std::vector<double> ones(nao, 1.0);
     cudaMemcpy2D(identity, (nao + 1) * sizeof(double), ones.data(), sizeof(double), sizeof(double), nao,
                  cudaMemcpyHostToDevice);
-    for (size_t start = 0; start < nocc; start += block) {
-        const size_t n = std::min(block, nocc - start);
-        const uint64_t nl = n, nr = nao;
-        double* fl = factors;
-        double* fr = factors + (count == 2 ? n * naux * nao : 0);
-        CHECK_CUEST(cuestDFMOIntegralsCompute(cuest_handle, cuest_df_plan_, params, &variable, scratch, 1, &nl, &nr,
-                                              left + start * nao, identity, fl));
-        if (count == 2)
-            CHECK_CUEST(cuestDFMOIntegralsCompute(cuest_handle, cuest_df_plan_, params, &variable, scratch, 1, &nl,
-                                                  &nr, right + start * nao, identity, fr));
-        const double beta = start ? 1.0 : 0.0;
-        // Row-major K = Bl^T Br over the combined (Q, i) index: column-major K^T = Br^T Bl.
-        if (cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, nao, nao, naux * n, &one, fr, nao, fl, nao, &beta, K,
-                        nao) != CUBLAS_STATUS_SUCCESS)
-            throw PSIEXCEPTION("cuESTJK: integral-direct exchange GEMM failed.");
-        cudaDeviceSynchronize();
+    auto run = [&](size_t blk) {
+        const uint64_t ql = blk, qr = nao;
+        cuestWorkspaceDescriptor_t d{};
+        CHECK_CUEST(cuestDFMOIntegralsComputeWorkspaceQuery(cuest_handle, cuest_df_plan_, params, &variable, &d, 1, &ql,
+                                                            &qr, nullptr, nullptr, nullptr));
+        cuestWorkspace_t* scratch = cuest_common::allocateWorkspace(&d);
+        double* factors = nullptr;
+        if (cudaMalloc(reinterpret_cast<void**>(&factors), blk * per_occ) != cudaSuccess) {
+            cuest_common::freeWorkspace(scratch);
+            throw PSIEXCEPTION("cuESTJK: integral-direct exchange allocation failed.");
+        }
+        try {
+            for (size_t start = 0; start < nocc; start += blk) {
+                const size_t n = std::min(blk, nocc - start);
+                const uint64_t nl = n, nr = nao;
+                double* fl = factors;
+                double* fr = factors + (count == 2 ? n * naux * nao : 0);
+                CHECK_CUEST(cuestDFMOIntegralsCompute(cuest_handle, cuest_df_plan_, params, &variable, scratch, 1, &nl,
+                                                      &nr, left + start * nao, identity, fl));
+                if (count == 2)
+                    CHECK_CUEST(cuestDFMOIntegralsCompute(cuest_handle, cuest_df_plan_, params, &variable, scratch, 1,
+                                                          &nl, &nr, right + start * nao, identity, fr));
+                const double beta = start ? 1.0 : 0.0;
+                // Row-major K = Bl^T Br over the combined (Q, i) index: column-major K^T = Br^T Bl.
+                if (cublasDgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, nao, nao, naux * n, &one, fr, nao, fl, nao,
+                                &beta, K, nao) != CUBLAS_STATUS_SUCCESS)
+                    throw PSIEXCEPTION("cuESTJK: integral-direct exchange GEMM failed.");
+                cudaDeviceSynchronize();
+            }
+        } catch (...) {
+            cudaFree(factors);
+            cuest_common::freeWorkspace(scratch);
+            throw;
+        }
+        cudaFree(factors);
+        cuest_common::freeWorkspace(scratch);
+    };
+    // If a block fails, halve it and retry.
+    for (;;) {
+        try {
+            run(block);
+            break;
+        } catch (const PsiException&) {
+            cudaGetLastError();
+            if (block == 1) {
+                cudaFree(identity);
+                throw;
+            }
+            block /= 2;
+        }
     }
-    cudaFree(factors);
     cudaFree(identity);
-    cuest_common::freeWorkspace(scratch);
     CHECK_CUEST(cuestParametersDestroy(CUEST_DFMOINTEGRALSCOMPUTE_PARAMETERS, params));
 }
 
