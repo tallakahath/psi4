@@ -159,7 +159,8 @@ class CuestWorkspace {
 class CuestDFPlan {
    public:
     CuestDFPlan(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> aux, double exchange_fraction,
-                const std::string& direct_mode, double pair_threshold, double fitting_condition)
+                const std::string& direct_mode, double pair_threshold, double fitting_condition,
+                int emulation_bits = 0)
         : nao(primary->nbf()), naux(aux->nbf()) {
         if (!aux->has_puream())
             throw PSIEXCEPTION("cuEST DF-MP2 requires a spherical-harmonic auxiliary basis; '" + aux->name() +
@@ -202,6 +203,19 @@ class CuestDFPlan {
         CHECK_CUEST(cuestParametersConfigure(CUEST_DFINTPLAN_PARAMETERS, params,
                                              CUEST_DFINTPLAN_PARAMETERS_FITTING_CUTOFF, &fitting_condition,
                                              sizeof(double)));
+        // 0: native FP64 in the three-index fitting (and the MO transforms built on it)
+        auto emulation = emulation_bits > 0 ? CUEST_EMULATION_USAGE_MODE_DEFAULT : CUEST_EMULATION_USAGE_MODE_OFF;
+        CHECK_CUEST(cuestParametersConfigure(
+            CUEST_DFINTPLAN_PARAMETERS, params,
+            CUEST_DFINTPLAN_PARAMETERS_DETAIL_THREE_INDEX_FITTING_FIXEDPOINT_EMULATION_USAGE_MODE, &emulation,
+            sizeof(emulation)));
+        if (emulation_bits > 0) {
+            int32_t bits = emulation_bits;
+            CHECK_CUEST(cuestParametersConfigure(
+                CUEST_DFINTPLAN_PARAMETERS, params,
+                CUEST_DFINTPLAN_PARAMETERS_DETAIL_THREE_INDEX_FITTING_FIXEDPOINT_EMULATION_MANTISSA_BIT_COUNT, &bits,
+                sizeof(bits)));
+        }
         CHECK_CUEST(cuestDFIntPlanCreateWorkspaceQuery(cuest_handle, pbasis, abasis, pairs_, params, &persistent,
                                                        &temporary, nullptr));
         stored_bytes_ = persistent.deviceBufferSizeInBytes + temporary.deviceBufferSizeInBytes;
@@ -370,8 +384,12 @@ size_t block_cap(Options& options, size_t n) {
 
 double pair_threshold(Options& options) { return std::max(options.get_double("INTS_TOLERANCE"), 1.0E-14); }
 
-// The MO transforms run in native FP64, independent of CUEST_MIXED_PRECISION.
-void set_native_fp64() { CHECK_CUEST(cuestSetMathMode(cuest_handle, CUEST_NATIVE_FP64_MATH_MODE)); }
+// Emulation in the MO transforms is opt-in through CUEST_DFMP2_EMULATION_BITS.
+void set_math_mode(Options& options) {
+    CHECK_CUEST(cuestSetMathMode(cuest_handle, options.get_int("CUEST_DFMP2_EMULATION_BITS") > 0
+                                                   ? CUEST_DEFAULT_MATH_MODE
+                                                   : CUEST_NATIVE_FP64_MATH_MODE));
+}
 
 }  // namespace
 
@@ -391,9 +409,10 @@ void RDFMP2cuEST::print_header() {
 
 void RDFMP2cuEST::build_ri_plan() {
     phase_s_["ri_plan"] += timed([&] {
-        set_native_fp64();
+        set_math_mode(options_);
         ri_plan_ = std::make_unique<CuestDFPlan>(basisset_, ribasis_, 1.0, options_.get_str("CUEST_DF_INTEGRAL_DIRECT"),
-                                                 pair_threshold(options_), options_.get_double("DF_FITTING_CONDITION"));
+                                                 pair_threshold(options_), options_.get_double("DF_FITTING_CONDITION"),
+                         options_.get_int("CUEST_DFMP2_EMULATION_BITS"));
     });
     outfile->Printf("\t cuEST RI plan: NAUX = %zu, 3-index integrals %s\n\n", ri_plan_->naux,
                     ri_plan_->direct() ? "direct" : "stored");
@@ -829,9 +848,10 @@ void RDFMP2cuEST::form_gradient() {
     gradients_["Exchange"] = std::make_shared<Matrix>("Exchange Gradient", natom, 3);
     gradients_["Coulomb"] = std::make_shared<Matrix>("Coulomb Gradient", natom, 3);
     phase_s_["grad_sep_K"] += timed([&] {
-        set_native_fp64();  // the CPHF JK object may have switched the handle to emulation
+        set_math_mode(options_);  // the CPHF JK object may have changed the handle's mode
         CuestDFPlan plan(basisset_, jkfit, 1.0, options_.get_str("CUEST_DF_INTEGRAL_DIRECT"), pair_threshold(options_),
-                         options_.get_double("DF_FITTING_CONDITION"));
+                         options_.get_double("DF_FITTING_CONDITION"),
+                         options_.get_int("CUEST_DFMP2_EMULATION_BITS"));
         const size_t Q = plan.naux;
         DeviceBuffer dCo = upload(transposed(*Cocc));
         DeviceBuffer dC = upload(transposed(*C));
@@ -852,7 +872,8 @@ void RDFMP2cuEST::form_gradient() {
     });
     phase_s_["grad_sep_J"] += timed([&] {
         CuestDFPlan plan(basisset_, jkfit, 0.0, "TRUE", pair_threshold(options_),
-                         options_.get_double("DF_FITTING_CONDITION"));
+                         options_.get_double("DF_FITTING_CONDITION"),
+                         options_.get_int("CUEST_DFMP2_EMULATION_BITS"));
         auto Dp = D->clone();
         Dp->add(PFAO);
         auto Dm = D->clone();
