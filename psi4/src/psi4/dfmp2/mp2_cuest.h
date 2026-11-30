@@ -74,6 +74,8 @@ class RDFMP2cuEST : public RDFMP2 {
     /// Virtual-blocked pass over (ai|bj) for P_ij.
     SharedMatrix virtual_pass();
     void print_phases() const;
+    /// Prints the cuEST plan and scratch sizes this system needs, without the large allocations.
+    void probe_memory();
 };
 
 }  // namespace dfmp2
