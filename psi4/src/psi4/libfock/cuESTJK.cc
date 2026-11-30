@@ -89,7 +89,8 @@ cuESTJK::cuESTJK(std::shared_ptr<BasisSet> primary, std::shared_ptr<BasisSet> au
     cuest_auxiliary_basis_ = auxiliary->cuest_basis();
 
     condition_ = options.get_double("DF_FITTING_CONDITION");
-    pq_threshold_ = options.get_double("INTS_TOLERANCE");
+    // Modules that leave INTS_TOLERANCE at 0 (DFMP2's CPHF) would get an unscreened pair list.
+    pq_threshold_ = std::max(options.get_double("INTS_TOLERANCE"), 1.0E-14);
     dfk_slices_ = options.get_int("CUEST_DFK_SLICES");
     dfk_moduli_ = options.get_int("CUEST_DFK_MODULI");
 }
@@ -297,7 +298,8 @@ void cuESTJK::compute_integral_direct_K(size_t nocc, const double* left, const d
                          std::min<size_t>(free_bytes / 10, size_t(4) << 30));
     const size_t fixed = sizeof(double) * nao * nao;
     const size_t per_occ = sizeof(double) * count * naux * nao;
-    const size_t budget = static_cast<size_t>(0.8 * free_bytes);
+    // The SDK allocates beyond the queried scratch inside the transform.
+    const size_t budget = static_cast<size_t>(0.6 * free_bytes);
     if (budget <= fixed + per_occ + variable.deviceBufferSizeInBytes)
         throw PSIEXCEPTION("cuESTJK: insufficient device memory for one occupied integral-direct exchange block.");
     size_t block = std::min(nocc, (budget - fixed - variable.deviceBufferSizeInBytes) / per_occ);
