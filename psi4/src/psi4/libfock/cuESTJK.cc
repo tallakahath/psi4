@@ -317,8 +317,7 @@ void cuESTJK::compute_integral_direct_K(size_t nocc, const double* left, const d
         cuestWorkspaceDescriptor_t d{};
         CHECK_CUEST(cuestDFMOIntegralsComputeWorkspaceQuery(cuest_handle, cuest_df_plan_, params, &variable, &d, 1, &nl,
                                                             &nr, nullptr, nullptr, nullptr));
-        // The SDK allocates an intermediate about the size of the output beyond the scratch it reports.
-        if (fixed + 2 * block * per_occ + d.deviceBufferSizeInBytes <= budget) break;
+        if (fixed + block * per_occ + d.deviceBufferSizeInBytes <= budget) break;
     }
     if (!block) throw PSIEXCEPTION("cuESTJK: insufficient device memory for integral-direct exchange.");
     double* identity = nullptr;
@@ -366,7 +365,7 @@ void cuESTJK::compute_integral_direct_K(size_t nocc, const double* left, const d
         cudaFree(factors);
         cuest_common::freeWorkspace(scratch);
     };
-    // The SDK can throw on blocks its workspace query accepted (observed after the DF-MP2 CPHF); retry smaller.
+    // The SDK can throw on blocks its workspace query accepted (seen in the DF-MP2 CPHF); retry smaller.
     for (;;) {
         try {
             run(block);
