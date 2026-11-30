@@ -46,7 +46,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <limits>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -310,9 +309,9 @@ void cuESTJK::compute_integral_direct_K(size_t nocc, const double* left, const d
     const size_t budget = static_cast<size_t>(0.85 * free_bytes);
     if (budget <= fixed + per_occ + variable.deviceBufferSizeInBytes)
         throw PSIEXCEPTION("cuESTJK: insufficient device memory for one occupied integral-direct exchange block.");
-    // Keep each [naux, block, nao] output under 2^31 elements.
-    const size_t int_limit = std::max<size_t>(1, size_t(std::numeric_limits<int32_t>::max()) / (naux * nao));
-    size_t block = std::min({nocc, int_limit, (budget - fixed - variable.deviceBufferSizeInBytes) / per_occ});
+    size_t block = std::min(nocc, (budget - fixed - variable.deviceBufferSizeInBytes) / per_occ);
+    // Start from the last block that worked, so a failing size is not retried on every build.
+    if (direct_k_block_) block = std::min(block, direct_k_block_);
     for (; block > 0; block /= 2) {
         const uint64_t nl = block, nr = nao;
         cuestWorkspaceDescriptor_t d{};
@@ -371,6 +370,7 @@ void cuESTJK::compute_integral_direct_K(size_t nocc, const double* left, const d
     for (;;) {
         try {
             run(block);
+            direct_k_block_ = std::max(direct_k_block_, block);
             break;
         } catch (const PsiException&) {
             cudaGetLastError();
@@ -379,6 +379,7 @@ void cuESTJK::compute_integral_direct_K(size_t nocc, const double* left, const d
                 throw;
             }
             block /= 2;
+            direct_k_block_ = block;
         }
     }
     cudaFree(identity);

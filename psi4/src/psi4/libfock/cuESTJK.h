@@ -92,6 +92,8 @@ class PSI_API cuESTJK : public JK {
 
     /// Whether K comes from the DF plan. Subclasses that build K elsewhere get a J-only plan.
     virtual bool exchange_from_df_plan() const { return true; }
+    /// Largest direct-exchange occupied block known to work; 0 until the first build.
+    size_t direct_k_block_ = 0;
     /// K for nocc left (and, if not null, right) occupied rows on the device from an integral-direct plan.
     void compute_integral_direct_K(size_t nocc, const double* left, const double* right, double* K);
     /// Resolves CUEST_DF_INTEGRAL_DIRECT for a plan with the given exchange fractions.
