@@ -50,6 +50,7 @@
 #include "psi4/libqt/qt.h"
 #include "psi4/liboptions/liboptions.h"
 
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -59,6 +60,7 @@
 #include <vector>
 
 extern cudaStream_t stream_handle;
+extern cublasHandle_t cublas_handle;
 
 namespace psi {
 namespace dfmp2 {
@@ -378,6 +380,40 @@ std::vector<std::pair<size_t, size_t>> blocks(size_t n, size_t b) {
     return out;
 }
 
+/// cuBLAS fixed-point FP64 emulation for our own GEMMs while in scope; bits <= 0 leaves native FP64.
+class GemmEmulation {
+   public:
+    explicit GemmEmulation(int bits) : on_(bits > 0) {
+        if (!on_) return;
+#if CUBLAS_VER_MAJOR >= 13
+        cublasGetMathMode(cublas_handle, &previous_);
+        // EAGER: emulate even where cuBLAS would judge native FP64 faster, so the setting is what runs.
+        if (cublasSetMathMode(cublas_handle, CUBLAS_FP64_EMULATED_FIXEDPOINT_MATH) != CUBLAS_STATUS_SUCCESS ||
+            cublasSetEmulationStrategy(cublas_handle, CUBLAS_EMULATION_STRATEGY_EAGER) != CUBLAS_STATUS_SUCCESS ||
+            cublasSetFixedPointEmulationMantissaControl(cublas_handle, CUDA_EMULATION_MANTISSA_CONTROL_FIXED) !=
+                CUBLAS_STATUS_SUCCESS ||
+            cublasSetFixedPointEmulationMaxMantissaBitCount(cublas_handle, bits) != CUBLAS_STATUS_SUCCESS)
+            throw PSIEXCEPTION("cuEST DF-MP2: could not enable cuBLAS FP64 emulation.");
+#else
+        throw PSIEXCEPTION("cuEST DF-MP2: CUEST_DFMP2_GEMM_EMULATION_BITS needs cuBLAS 13 or newer.");
+#endif
+    }
+    ~GemmEmulation() {
+#if CUBLAS_VER_MAJOR >= 13
+        if (on_) {
+            cublasSetMathMode(cublas_handle, previous_);
+            cublasSetEmulationStrategy(cublas_handle, CUBLAS_EMULATION_STRATEGY_DEFAULT);
+        }
+#endif
+    }
+    GemmEmulation(const GemmEmulation&) = delete;
+    GemmEmulation& operator=(const GemmEmulation&) = delete;
+
+   private:
+    bool on_;
+    cublasMath_t previous_ = CUBLAS_DEFAULT_MATH;
+};
+
 /// Orbital block cap from CUEST_DFMP2_BLOCK_LIMIT (0: limited by device memory only).
 size_t block_cap(Options& options, size_t n) {
     const int cap = options.get_int("CUEST_DFMP2_BLOCK_LIMIT");
@@ -527,6 +563,7 @@ void RDFMP2cuEST::occupied_pass(bool gradient) {
                 BJ = W1.get();
             }
             t_pairs += timed([&] {
+                GemmEmulation emulation(options_.get_int("CUEST_DFMP2_GEMM_EMULATION_BITS"));
                 for (const auto& [is, ns] : blocks(ni, bsub)) {
                     for (const auto& [js, ms] : blocks(nj, bsub)) {
                         if (!gradient && j0 + js > i0 + is + ns - 1) continue;  // all j > i
@@ -669,6 +706,7 @@ SharedMatrix RDFMP2cuEST::virtual_pass() {
                     plan.mo_ints(nb, dCv.get() + b0 * nso, o, dCo.get(), BB.get());
                     B = BB.get();
                 }
+                GemmEmulation emulation(options_.get_int("CUEST_DFMP2_GEMM_EMULATION_BITS"));
                 for (const auto& [as, ns] : blocks(na, bsub)) {
                     for (const auto& [bs, ms] : blocks(nb, bsub)) {
                         dgemm('T', 'N', ns * o, ms * o, Q, 1.0, BA.get() + as * o, na * o, B + bs * o, nb * o, 0.0,
