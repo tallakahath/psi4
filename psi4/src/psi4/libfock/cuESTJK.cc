@@ -298,8 +298,7 @@ void cuESTJK::compute_integral_direct_K(size_t nocc, const double* left, const d
                          std::min<size_t>(free_bytes / 10, size_t(4) << 30));
     const size_t fixed = sizeof(double) * nao * nao;
     const size_t per_occ = sizeof(double) * count * naux * nao;
-    // Leave headroom beyond the queried scratch.
-    const size_t budget = static_cast<size_t>(0.6 * free_bytes);
+    const size_t budget = static_cast<size_t>(0.85 * free_bytes);
     if (budget <= fixed + per_occ + variable.deviceBufferSizeInBytes)
         throw PSIEXCEPTION("cuESTJK: insufficient device memory for one occupied integral-direct exchange block.");
     size_t block = std::min(nocc, (budget - fixed - variable.deviceBufferSizeInBytes) / per_occ);
@@ -309,7 +308,8 @@ void cuESTJK::compute_integral_direct_K(size_t nocc, const double* left, const d
         cuestWorkspaceDescriptor_t d{};
         CHECK_CUEST(cuestDFMOIntegralsComputeWorkspaceQuery(cuest_handle, cuest_df_plan_, params, &variable, &d, 1, &nl,
                                                             &nr, nullptr, nullptr, nullptr));
-        if (fixed + block * per_occ + d.deviceBufferSizeInBytes <= budget) {
+        // Size the block with 2x output headroom next to the queried scratch.
+        if (fixed + 2 * block * per_occ + d.deviceBufferSizeInBytes <= budget) {
             scratch_desc = d;
             break;
         }
