@@ -35,6 +35,8 @@
 #include "psi4/psi4-dec.h"
 #include "psi4/psifiles.h"
 #include "psi4/libfock/cuESTCommon.h"
+#include "psi4/libfock/cuESTGridKJK.h"
+#include "psi4/libfock/jk.h"
 #include "psi4/libfock/cuESTLinalg.h"
 #include "psi4/libmints/basisset.h"
 #include "psi4/libmints/extern.h"
@@ -847,7 +849,22 @@ void RDFMP2cuEST::form_gradient() {
     auto jkfit = get_basisset("DF_BASIS_SCF");
     gradients_["Exchange"] = std::make_shared<Matrix>("Exchange Gradient", natom, 3);
     gradients_["Coulomb"] = std::make_shared<Matrix>("Coulomb Gradient", natom, 3);
-    phase_s_["grad_sep_K"] += timed([&] {
+    const bool grid_k = options_.get_str("SCF_TYPE") == "DFDIRJ+COSX";
+    if (grid_k) phase_s_["grad_sep_K"] += timed([&] {
+        // Grid-K reference: the exchange form is symmetric bilinear, so B(D, PF) = 1/4 [E(D+PF) - E(D-PF)].
+        auto jk = JK::build_JK(basisset_, jkfit, options_, false, memory_ / 8);
+        auto gk = std::dynamic_pointer_cast<cuESTGridKJK>(jk);
+        if (!gk) throw PSIEXCEPTION("cuEST DF-MP2: SCF_TYPE DFDIRJ+COSX needs the cuEST Grid-K JK object.");
+        gk->set_do_K(true);
+        gk->initialize();
+        gk->set_COSX_grid("Final");
+        auto Dp = D->clone();
+        Dp->add(PFAO);
+        auto Dm = D->clone();
+        Dm->subtract(PFAO);
+        gradients_["Exchange"]->add(gk->exchange_gradient({Dp, Dm}, {-1.0 / 16.0, 1.0 / 16.0}));
+    });
+    if (!grid_k) phase_s_["grad_sep_K"] += timed([&] {
         set_math_mode(options_);  // the CPHF JK object may have changed the handle's mode
         CuestDFPlan plan(basisset_, jkfit, 1.0, options_.get_str("CUEST_DF_INTEGRAL_DIRECT"), pair_threshold(options_),
                          options_.get_double("DF_FITTING_CONDITION"),
