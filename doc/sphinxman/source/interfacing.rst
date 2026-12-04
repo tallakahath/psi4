@@ -56,12 +56,14 @@ platform capabilities, *etc*.
    fchk
    plugin_psi4fockci
    gau2grid
+   gauxc
    gcp
    gdma
    libint
    molden
    mrcc
    ooo
+   otr
    pcmsolver
    simint
    plugin_snsmp2
