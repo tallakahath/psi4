@@ -159,14 +159,7 @@ class PSI_API DFHelper {
     ///
     /// Do we calculate omega exchange and regular hf exchange together?
     /// @param wcombine boolean: all exchange in one matrix
-    /// TODO: re-enable after all bugs are fixed.
-    // void set_wcombine(bool wcombine) {wcombine_ = wcombine;}
-    void set_wcombine(bool wcombine) {
-        if (wcombine) {
-            throw PSIEXCEPTION("JK: wcombine option is currently not available.");
-        }
-        wcombine_ = wcombine;
-    }
+    void set_wcombine(bool wcombine) { wcombine_ = wcombine; }
     bool get_wcombine() { return wcombine_; }
 
     ///
@@ -382,7 +375,7 @@ class PSI_API DFHelper {
     std::map<double, SharedMatrix> metrics_;
 
     // => in-core wK machinery <=
-    // Holds J^{-1/2}(A|w|mn).
+    // Holds J^{-1/2}(A|w|mn), or J^{-1/2}(alpha*(A|mn) + beta*(A|w|mn)) when wcombine_ is true.
     std::unique_ptr<double[]> wPpq_;
 
     // => AO building machinery <=

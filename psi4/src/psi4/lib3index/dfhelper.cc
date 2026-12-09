@@ -647,6 +647,14 @@ void DFHelper::prepare_AO_wK_core() {
         timer_off("DFH: wAO-Met. Contraction");
     }
 
+    if (wcombine_) {
+        const size_t nentries = big_skips_[nbf_];
+#pragma omp parallel for simd num_threads(nthreads_) schedule(static)
+        for (size_t k = 0; k < nentries; k++) {
+            wppq[k] = omega_alpha_ * ppq[k] + omega_beta_ * wppq[k];
+        }
+    }
+
     // no more need for metrics
     if (hold_met_) metrics_.clear();
 }

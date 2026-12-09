@@ -142,8 +142,7 @@ std::shared_ptr<JK> JK::build_JK(std::shared_ptr<BasisSet> primary, std::shared_
 
     } else if (jk_type == "MEM_DF") {
         auto jk = std::make_shared<MemDFJK>(primary, auxiliary, options);
-        // TODO: re-enable after fixing all bugs
-        jk->set_wcombine(false);
+        jk->set_wcombine(true);
         _set_dfjk_options<MemDFJK>(jk, options);
         if (options["WCOMBINE"].has_changed()) { jk->set_wcombine(options.get_bool("WCOMBINE")); }
 
