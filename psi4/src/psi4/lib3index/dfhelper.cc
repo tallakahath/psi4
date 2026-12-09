@@ -197,13 +197,12 @@ void DFHelper::initialize() {
             prepare_AO_core();
         }
     } else if (!direct_ && !direct_iaQ_) {
-        prepare_AO();
         if (do_wK_) {
             std::stringstream error;
-            error << "DFHelper: not equipped to do wK out of core. \nPlease supply more memory or remove scf_type Mem_DF from the imput file";
+            error << "DFHelper: not equipped to do wK out of core. \nPlease supply more memory or remove scf_type Mem_DF from the input file";
             throw PSIEXCEPTION(error.str().c_str());
-            //prepare_AO_wK();
         }
+        prepare_AO();
     }
 
     built_ = true;
@@ -699,7 +698,9 @@ void DFHelper::prepare_AO_wK_core() {
 }
 std::pair<size_t, size_t> DFHelper::pshell_blocks_for_AO_build(const size_t mem, size_t symm,
                                                                std::vector<std::pair<size_t, size_t>>& b) {
-    size_t full_3index = (symm ? big_skips_[nbf_] : 0);
+    size_t full_3index =
+        (symm ? (do_wK_ ? (wcombine_ ? 2 * big_skips_[nbf_] : 3 * big_skips_[nbf_]) : big_skips_[nbf_]) : 0);
+    size_t met_mem = (hold_met_ ? (do_wK_ ? 3 : 2) : (do_wK_ ? 2 : 1)) * naux_ * naux_;
     size_t constraint, end, begin, current, block_size, tmpbs, total, count, largest;
     block_size = tmpbs = total = count = largest = 0;
     for (size_t i = 0; i < pshells_; i++) {
@@ -709,47 +710,31 @@ std::pair<size_t, size_t> DFHelper::pshell_blocks_for_AO_build(const size_t mem,
         tmpbs += end - begin + 1;
 
         if (symm) {
-            // in-core symmetric
-            // get current cost of this block of AOs and add it to the total
-            // the second buffer is accounted for with full AO_core
+            // in-core symmetric: scratch block buffer(s) alongside resident AO tensors and metrics
             current = symm_big_skips_[end + 1] - symm_big_skips_[begin];
-            if (do_wK_) {
-                if (wcombine_) {
-                    current *= 2; 
-                }
-                else {
-                    current *= 3;
-                } 
-            }
             total += current;
         } else {
-            // on-disk
-            // get current cost of this block of AOs and add it to the total
-            // count current twice, for both pre and post contracted buffers
+            // on-disk: pre- and post-contracted buffers (prepare_AO allocates plargest / 2 each)
             current = big_skips_[end + 1] - big_skips_[begin];
-            if (do_wK_) {
-                current *= 3;
-            }
             total += 2 * current;
         }
 
-        constraint = total;
-        constraint += full_3index;
-        constraint += (hold_met_ ? naux_ * naux_ : total);
+        constraint = (symm && do_wK_ ? 2 * total : total) + full_3index + met_mem;
         if (constraint > mem || i == pshells_ - 1) {
-            if (count == 1 && i != pshells_ - 1) {
-                std::stringstream error;
-                error << "DFHelper: not enough memory for (p shell) AO blocking!"
-                      << " required memory: " << constraint * 8 / (1024 * 1024 * 1024.0) << " [GiB].";
-                throw PSIEXCEPTION(error.str().c_str());
-            }
             if (constraint > mem) {
-                total -= current;
+                if (count == 1) {
+                    std::stringstream error;
+                    error << "DFHelper: not enough memory for (p shell) AO blocking!"
+                          << " required memory: " << constraint * 8 / (1024 * 1024 * 1024.0) << " [GiB].";
+                    throw PSIEXCEPTION(error.str().c_str());
+                }
+                total -= (symm ? current : 2 * current);
                 tmpbs -= end - begin + 1;
                 b.push_back(std::make_pair(i - count + 1, i - 1));
                 i--;
-            } else if (i == pshells_ - 1)
+            } else if (i == pshells_ - 1) {
                 b.push_back(std::make_pair(i - count + 1, i));
+            }
             if (largest < total) {
                 largest = total;
                 block_size = tmpbs;
@@ -825,8 +810,14 @@ std::tuple<size_t, size_t> DFHelper::Qshell_blocks_for_JK_build(std::vector<std:
     // C_buffers
     size_t T3 = std::max(nthreads_ * nbf_ * nbf_, nthreads_ * nbf_ * max_nocc);
 
-    // total AO buffer size is max if core alg is used, otherwise init to 0
-    size_t total_AO_buffer = (AO_core_ ? big_skips_[nbf_] : 0);
+    // Count all actually-allocated in-core AO tensors on every block.
+    size_t resident_AO = 0;
+    if (AO_core_) {
+        if (Ppq_) resident_AO += big_skips_[nbf_];
+        if (wPpq_) resident_AO += big_skips_[nbf_];
+        if (m1Ppq_) resident_AO += big_skips_[nbf_];
+    }
+    size_t total_AO_buffer = resident_AO;
 
     size_t block_size = 0, largest = 0;
     for (size_t i = 0, tmpbs = 0, count = 1; i < Qshells_; i++, count++) {
@@ -844,13 +835,13 @@ std::tuple<size_t, size_t> DFHelper::Qshell_blocks_for_JK_build(std::vector<std:
         constraint += (lr_symmetric ? T2 : T2 * tmpbs);
 
         if (constraint > memory_ || i == Qshells_ - 1) {
-            if (count == 1 && i != Qshells_ - 1) {
-                std::stringstream error;
-                error << "DFHelper: not enough memory for JK blocking!";
-                throw PSIEXCEPTION(error.str().c_str());
-            }
             if (constraint > memory_) {
-                total_AO_buffer -= current;
+                if (count == 1) {
+                    std::stringstream error;
+                    error << "DFHelper: not enough memory for JK blocking!";
+                    throw PSIEXCEPTION(error.str().c_str());
+                }
+                total_AO_buffer -= (AO_core_ ? 0 : current);
                 tmpbs -= end - begin + 1;
                 b.push_back(std::make_pair(i - count + 1, i - 1));
                 i--;
@@ -861,7 +852,8 @@ std::tuple<size_t, size_t> DFHelper::Qshell_blocks_for_JK_build(std::vector<std:
                 largest = total_AO_buffer;
                 block_size = tmpbs;
             }
-            count = total_AO_buffer = tmpbs = 0;
+            count = tmpbs = 0;
+            total_AO_buffer = resident_AO;
         }
     }
 
@@ -1446,12 +1438,12 @@ double* DFHelper::metric_prep_core(double m_pow) {
     }
     if (!on) {
         power = m_pow;
-        SharedMatrix J = metrics_[1.0];
-        if ( fabs(m_pow - 1.0) < 1e-13 ) {
-            return J->pointer()[0];
-        } else {
-            J->power(power, condition_);
+        if (std::fabs(m_pow - 1.0) < 1e-13) {
+            return metrics_[1.0]->pointer()[0];
         }
+        // Clone so raising to m_pow does not mutate metrics_[1.0] in place.
+        SharedMatrix J = metrics_[1.0]->clone();
+        J->power(power, condition_);
         metrics_[power] = J;
     }
     return metrics_[power]->pointer()[0];
@@ -1525,8 +1517,9 @@ double* DFHelper::metric_inverse_prep_core() {
     if (!on) {
         power = -1.0;
         timer_on("DFH: metric power");
-        SharedMatrix J = metrics_[1.0];
+        SharedMatrix J = metrics_[1.0]->clone();
         J->invert();
+        metrics_[power] = J;
         timer_off("DFH: metric power");
     }
 
@@ -3014,6 +3007,9 @@ void DFHelper::build_JK(std::vector<SharedMatrix> Cleft, std::vector<SharedMatri
     if (debug_) {
         outfile->Printf("Entering DFHelper::build_JK\n");
     }
+    if (do_wK && (!wPpq_ || !m1Ppq_)) {
+        throw PSIEXCEPTION("DFHelper::build_JK: wK was requested, but DFHelper was initialized without wK tensors.");
+    }
     bool store_k = do_K;
     if ( do_wK && wcombine_ ) { do_K = false; } 
 
@@ -3025,7 +3021,7 @@ void DFHelper::build_JK(std::vector<SharedMatrix> Cleft, std::vector<SharedMatri
         timer_off("DFH: compute_JK()");
     }
 
-    if (do_wK_) {
+    if (do_wK) {
         timer_on("DFH: compute_wK()");
         compute_wK(Cleft, Cright, wK, max_nocc, do_J, do_K, do_wK);
         timer_off("DFH: compute_wK()");

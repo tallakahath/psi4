@@ -1154,6 +1154,7 @@ void DiskDFJK::initialize_wK_disk() {
             rebuild_wK_disk();
         }
         psio_->close(unit_, 1);
+        return;
     }
 
     size_t nshell = primary_->nshell();

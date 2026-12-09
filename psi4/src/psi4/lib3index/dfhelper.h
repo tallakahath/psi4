@@ -362,9 +362,9 @@ class PSI_API DFHelper {
     bool ordered_ = false;
     bool do_wK_ = false;
     bool wcombine_ = false;
-    double omega_;
-    double omega_alpha_;
-    double omega_beta_;
+    double omega_ = 0.0;
+    double omega_alpha_ = 1.0;
+    double omega_beta_ = 0.0;
     bool debug_ = false;
     // Can we early-exit prepare_sparsity?
     bool sparsity_prepared_ = false;
